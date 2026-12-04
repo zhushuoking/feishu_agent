@@ -6,11 +6,13 @@
 3. 机器人自己发的消息要能识别出来，否则提醒会被再次当成新任务
 """
 
+import json
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any, List, Optional
 
 TZ_SHANGHAI = timezone(timedelta(hours=8))
+ATTACHMENT_KEYS = {"file": "file_key", "image": "image_key"}
 
 
 @dataclass
@@ -36,6 +38,8 @@ class MessageCommand:
     root_id: Optional[str] = None
     parent_id: Optional[str] = None
     sent_at: Optional[datetime] = None
+    message_type: str = "text"
+    attachment_name: Optional[str] = None
 
     @property
     def is_from_bot(self) -> bool:
@@ -76,13 +80,22 @@ def parse_event(event: Any, header: Any = None) -> MessageCommand:
     msg = event.message
     sender = event.sender
 
-    raw_text = ""
+    message_type = getattr(msg, "message_type", None) or "text"
     try:
-        import json
-
-        raw_text = (json.loads(msg.content or "{}") or {}).get("text", "")
-    except Exception:
+        content = json.loads(getattr(msg, "content", None) or "{}")
+    except (TypeError, ValueError):
+        content = {}
+    if not isinstance(content, dict):
+        content = {}
+    raw_text = content.get("text", "")
+    if not isinstance(raw_text, str):
         raw_text = ""
+    attachment_name = None
+    resource_key = content.get(ATTACHMENT_KEYS.get(message_type))
+    if isinstance(resource_key, str) and resource_key:
+        name = content.get("file_name")
+        attachment_name = " ".join(name.split())[:255] if isinstance(name, str) else ""
+        attachment_name = attachment_name or ("图片" if message_type == "image" else "未命名文件")
 
     mentions = [
         Mention(
@@ -116,4 +129,6 @@ def parse_event(event: Any, header: Any = None) -> MessageCommand:
         root_id=getattr(msg, "root_id", None) or None,
         parent_id=getattr(msg, "parent_id", None) or None,
         sent_at=sent_at,
+        message_type=message_type,
+        attachment_name=attachment_name,
     )

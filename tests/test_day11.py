@@ -260,7 +260,7 @@ def test_candidate_and_task_buttons_do_not_collide(task):
         repo.list_candidates(status=None, limit=1)[0]
     )
     cand_actions = set(_actions(cand_card))
-    assert cand_actions == {"confirm", "reject"}
+    assert cand_actions == {cards.ACTION_CONFIRM, cards.ACTION_EDIT, cards.ACTION_REJECT}
     assert not cand_actions & {"start", "submit", "accept"}
 
 

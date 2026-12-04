@@ -15,7 +15,7 @@ SQLite 改 ENUM 等于重建表，首期表结构还会变，用字符串 + 应�
 
 from typing import List, Optional
 
-from sqlalchemy import ForeignKey, Index, Integer, JSON, String, Text, UniqueConstraint
+from sqlalchemy import ForeignKey, Index, Integer, JSON, String, Text, UniqueConstraint, text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from db import Base, TZAwareDateTime, now
@@ -121,6 +121,7 @@ class Task(Base):
     acceptance_criteria: Mapped[Optional[str]] = mapped_column(Text)
     deadline_text: Mapped[Optional[str]] = mapped_column(String(64))
     deadline_at: Mapped[Optional[object]] = mapped_column(TZAwareDateTime, index=True)
+    deadline_changed_at: Mapped[Optional[object]] = mapped_column(TZAwareDateTime)
     priority: Mapped[str] = mapped_column(String(8), default="normal")
 
     status: Mapped[str] = mapped_column(String(24), default=TASK_TODO, index=True)
@@ -129,6 +130,7 @@ class Task(Base):
 
     creator_open_id: Mapped[Optional[str]] = mapped_column(String(64))
     reviewer_open_id: Mapped[Optional[str]] = mapped_column(String(64))
+    primary_owner_open_id: Mapped[Optional[str]] = mapped_column(String(64))
     created_at: Mapped[object] = mapped_column(TZAwareDateTime, default=now)
     updated_at: Mapped[object] = mapped_column(TZAwareDateTime, default=now, onupdate=now)
     completed_at: Mapped[Optional[object]] = mapped_column(TZAwareDateTime)
@@ -141,6 +143,30 @@ class Task(Base):
     logs: Mapped[List["TaskStatusLog"]] = relationship(
         back_populates="task", cascade="all, delete-orphan", lazy="selectin"
     )
+    attachments: Mapped[List["TaskAttachment"]] = relationship(
+        cascade="all, delete-orphan", lazy="selectin", order_by="TaskAttachment.id"
+    )
+
+    @property
+    def latest_submission(self) -> Optional["TaskStatusLog"]:
+        return max(
+            (log for log in self.logs if log.to_status == TASK_PENDING_ACCEPTANCE
+             and log.from_status != TASK_PENDING_ACCEPTANCE),
+            key=lambda log: log.id, default=None,
+        )
+
+    @property
+    def current_attachments(self) -> List["TaskAttachment"]:
+        if self.status == TASK_CANCELLED:
+            return []
+        if self.status in (TASK_PENDING_ACCEPTANCE, TASK_DONE):
+            submission = self.latest_submission
+            if submission is None or submission.task_version is None:
+                return []
+            version = submission.task_version
+        else:
+            version = None
+        return [attachment for attachment in self.attachments if attachment.submission_version == version]
 
     @property
     def effective_reviewer_open_id(self) -> Optional[str]:
@@ -171,6 +197,29 @@ class Task(Base):
 
     def __repr__(self) -> str:
         return f"<Task {self.uid[:8]} {self.status} {self.title[:20]!r}>"
+
+
+class DeadlineRequest(Base):
+    """延期申请和处理结果。原期限与来源消息供审批和审计使用。"""
+
+    __tablename__ = "deadline_request"
+    __table_args__ = (
+        Index("uq_deadline_request_pending", "task_id", unique=True,
+              sqlite_where=text("status = 'pending'")),
+    )
+
+    uid: Mapped[str] = mapped_column(String(32), primary_key=True)
+    task_id: Mapped[int] = mapped_column(ForeignKey("task.id", ondelete="CASCADE"), index=True)
+    source_message_id: Mapped[str] = mapped_column(String(64), unique=True)
+    requester_open_id: Mapped[str] = mapped_column(String(64))
+    old_deadline: Mapped[object] = mapped_column(TZAwareDateTime)
+    new_deadline: Mapped[object] = mapped_column(TZAwareDateTime)
+    deadline_text: Mapped[str] = mapped_column(String(64))
+    reason: Mapped[str] = mapped_column(Text)
+    status: Mapped[str] = mapped_column(String(16), default="pending")
+    created_at: Mapped[object] = mapped_column(TZAwareDateTime, default=now)
+    decided_at: Mapped[Optional[object]] = mapped_column(TZAwareDateTime)
+    decided_by: Mapped[Optional[str]] = mapped_column(String(64))
 
 
 class TaskAssignee(Base):
@@ -206,11 +255,26 @@ class TaskStatusLog(Base):
     )
     from_status: Mapped[Optional[str]] = mapped_column(String(24))
     to_status: Mapped[str] = mapped_column(String(24))
+    task_version: Mapped[Optional[int]] = mapped_column(Integer)
     operator_open_id: Mapped[Optional[str]] = mapped_column(String(64))
     reason: Mapped[Optional[str]] = mapped_column(Text)
     created_at: Mapped[object] = mapped_column(TZAwareDateTime, default=now, index=True)
 
     task: Mapped["Task"] = relationship(back_populates="logs")
+
+
+class TaskAttachment(Base):
+    """交付文件保留飞书消息引用，首次提交时绑定到该轮验收。"""
+
+    __tablename__ = "task_attachment"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    task_id: Mapped[int] = mapped_column(
+        ForeignKey("task.id", ondelete="CASCADE"), index=True
+    )
+    source_message_id: Mapped[str] = mapped_column(String(64), unique=True)
+    file_name: Mapped[str] = mapped_column(String(255))
+    submission_version: Mapped[Optional[int]] = mapped_column(Integer)
 
 
 class TaskCard(Base):
@@ -275,6 +339,20 @@ NOTIFY_FAILED = "failed"     # 重试用尽，等人看
 NOTIFY_SKIPPED = "skipped"   # 主动放弃（过时了、免打扰、空内容）
 
 
+class WeeklyReport(Base):
+    __tablename__ = "weekly_report"
+    __table_args__ = (UniqueConstraint("chat_id", "week_start", name="uq_weekly_report_chat_week"),)
+
+    uid: Mapped[str] = mapped_column(String(32), primary_key=True)
+    chat_id: Mapped[str] = mapped_column(String(64))
+    week_start: Mapped[str] = mapped_column(String(10))
+    snapshot: Mapped[dict] = mapped_column(JSON)
+    status: Mapped[str] = mapped_column(String(16), default="pending")
+    operator_open_id: Mapped[Optional[str]] = mapped_column(String(64))
+    decided_at: Mapped[Optional[object]] = mapped_column(TZAwareDateTime)
+    created_at: Mapped[object] = mapped_column(TZAwareDateTime, default=now)
+
+
 class NotificationOutbox(Base):
     """通知发件箱（Day 12）。
 
@@ -320,6 +398,8 @@ class NotificationOutbox(Base):
 
     scheduled_at: Mapped[object] = mapped_column(TZAwareDateTime, default=now, index=True)
     sent_at: Mapped[Optional[object]] = mapped_column(TZAwareDateTime)
+    first_attempt_at: Mapped[Optional[object]] = mapped_column(TZAwareDateTime)
+    external_id: Mapped[Optional[str]] = mapped_column(String(64))
     created_at: Mapped[object] = mapped_column(TZAwareDateTime, default=now)
     updated_at: Mapped[object] = mapped_column(TZAwareDateTime, default=now, onupdate=now)
 

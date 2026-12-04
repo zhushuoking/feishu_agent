@@ -27,6 +27,8 @@ from typing import List, Optional, Tuple
 from sqlalchemy import select
 
 import db
+import cards
+import deadline_approval
 import permissions
 import repo
 import state_machine
@@ -57,6 +59,8 @@ _NON_ASSERTION = re.compile(r"如果|假如|要是|等到|一旦|计划|打算|�
 # 否定：「还没做完」「没卡住」。关键词前面三个字里出现否定词就整条作废。
 # 只往前看，所以「不做了」这种自带否定的说法不会被自己挡掉。
 _NEG_TAIL = re.compile(r"(还没|没有|没|未|不|别)$")
+_EXTENSION_PREFIX = re.compile(r"^(?:申请延期(?:到|至)?|(?:我)?(?:想|要|需要|请)(?:把截止(?:时间)?改到|延(?:期)?到)|延期到|延到)[：:\s]*")
+_EXTENSION_REASON = re.compile(r"[；;，,\n]+\s*原因\s*[：:]\s*")
 
 
 @dataclass
@@ -142,6 +146,20 @@ def _would_succeed(task: Task, action: str, open_id: str) -> bool:
     return permissions.can(task, open_id, action).ok
 
 
+def apply_attachment(cmd: MessageCommand) -> Applied:
+    if cmd.chat_type != "p2p":
+        return Applied(False)
+    tasks = resolve_tasks(cmd)
+    if len(tasks) != 1:
+        return Applied(False, "请在机器人私聊中回复对应的任务卡，再发送文件或图片。")
+    if not cmd.message_id or not cmd.attachment_name:
+        return Applied(False, "没有读到交付附件，请重新回复任务卡并发送文件或图片。")
+    result = repo.add_task_attachment(
+        tasks[0].uid, cmd.sender_open_id, cmd.message_id, cmd.attachment_name,
+    )
+    return Applied(result.ok, result.message, result.task)
+
+
 def apply_feedback(cmd: MessageCommand) -> Applied:
     """把一句话落到任务上。返回发送给操作者私聊的处理结果。
 
@@ -154,6 +172,19 @@ def apply_feedback(cmd: MessageCommand) -> Applied:
     """
     if (cmd.text or "").strip().splitlines()[:1] == ["补充信息"]:
         return _apply_supplement(cmd)
+    body = (cmd.text or "").strip()
+    extension = _EXTENSION_PREFIX.match(body)
+    if extension:
+        tasks = resolve_tasks(cmd)
+        if len(tasks) != 1:
+            return Applied(False, "请回复具体的任务卡或仅关联一条任务的原派发消息。")
+        parts = _EXTENSION_REASON.split(body[extension.end():], maxsplit=1)
+        if len(parts) != 2:
+            return Applied(False, cards.DEADLINE_REQUEST_HINT)
+        proposed = deadline.parse_extension_deadline(parts[0], cmd.sent_at or db.now())
+        ok, message = deadline_approval.submit(tasks[0].uid, cmd.sender_open_id, proposed,
+                                                parts[1], cmd.message_id)
+        return Applied(ok, message, tasks[0] if ok else None)
     reading = classify(cmd.text)
     if not reading:
         return Applied(False)

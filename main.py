@@ -72,6 +72,21 @@ def on_message(data: P2ImMessageReceiveV1) -> None:
         print(f"[SKIP] 机器人自己的消息 sender_type={cmd.sender_type}")
         return
 
+    # 附件按消息 ID 去重，数据库失败时仍可重投。
+    if cmd.message_type in models.ATTACHMENT_KEYS:
+        applied = feedback.apply_attachment(cmd)
+        if applied.text:
+            try:
+                feishu_api.send_text_to_user(cmd.sender_open_id, applied.text)
+            except Exception as exc:
+                print(f"[附件] 私聊回执发送异常：{type(exc).__name__}")
+        return
+
+    # 会议由独立消息级账本去重；默认关闭，不进入任务识别或个人日历。
+    import meeting
+    if meeting.route(cmd):
+        return
+
     # 2) 去重：同一 event_id 只处理一次
     if not store.is_new_event(cmd.event_id, cmd.message_id, cmd.chat_id):
         STATS["duplicate"] += 1
@@ -91,14 +106,18 @@ def on_message(data: P2ImMessageReceiveV1) -> None:
     #    模型很可能把它当成一条新任务建出来。
     try:
         applied = feedback.apply_feedback(cmd)
+    except Exception as exc:  # 反馈解析失败时仍允许进入普通任务识别
+        print(f"[反馈] 处理异常：{type(exc).__name__}: {exc}")
+    else:
         if applied.text:
             print(f"[反馈] {applied.text}")
-            feishu_api.send_text_to_user(cmd.sender_open_id, applied.text)
             if applied.ok:
                 events.flush_async()
+            try:
+                feishu_api.send_text_to_user(cmd.sender_open_id, applied.text)
+            except Exception as exc:
+                print(f"[反馈] 私聊回执发送异常：{type(exc).__name__}")
             return
-    except Exception as exc:  # 反馈层出错不该挡住正常的任务识别
-        print(f"[反馈] 处理异常：{type(exc).__name__}: {exc}")
 
     if cmd.chat_type == "p2p":
         feishu_api.send_text_to_user(

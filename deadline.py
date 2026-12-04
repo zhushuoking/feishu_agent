@@ -456,6 +456,32 @@ def parse_deadline(text: str, base: datetime) -> Deadline:
                     rule=rule, precision=precision, assumed=assumed)
 
 
+_EXTENSION_DATE_TIME = re.compile(
+    rf"(?P<date>\d{{4}}-\d{{1,2}}-\d{{1,2}}(?!\d)|\d{{4}}年\d{{1,2}}月\d{{1,2}}日|"
+    rf"(?:{_CN_NUM})月(?:{_CN_NUM})日|"
+    r"今天|明天|明日|后天|大后天|(?:下下|下|本|这)?(?:周|星期|礼拜)[一二三四五六日天1-7])"
+    rf"\s*(?P<clock>{_EXPLICIT_CLOCK.pattern}|{_CLOCK.pattern})?前?"
+)
+
+
+def parse_extension_deadline(text: str, base: datetime) -> Deadline:
+    """审批只接受一个明确日期，给了时刻时必须完整有效。"""
+    raw = text.strip()
+    normalized = raw.translate(_FULLWIDTH).replace("号", "日").replace("之前", "前").replace("以前", "前")
+    match = _EXTENSION_DATE_TIME.fullmatch(normalized) if len(raw) <= 64 else None
+    if match:
+        base = _ensure_tz(base)
+        day = _match_date(match["date"], base)
+        clock = _match_time(match["clock"]) if match["clock"] else None
+        if day and not day.past and (clock or not match["clock"]):
+            value = datetime.combine(day.date, clock.value if clock else WORKDAY_END, tzinfo=TZ_SHANGHAI)
+            if value >= base:
+                return Deadline(raw, STATUS_RESOLVED, value, rule=day.rule,
+                                precision=clock.precision if clock else "day",
+                                assumed=day.assumed or clock is None or clock.assumed)
+    return Deadline(raw, STATUS_UNRESOLVED, None, reason="请给出一个有效的日期和时间")
+
+
 def apply_to_tasks(tasks: List[object], base: Optional[datetime]) -> List[object]:
     """把一批任务候选的 deadline_text 解析成 deadline_at，并回写缺失字段。
 

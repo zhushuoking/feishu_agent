@@ -33,7 +33,7 @@ import db
 import repo
 import permissions
 from models import TZ_SHANGHAI
-from models_db import CAND_PENDING, TASK_NEEDS_INFO, TASK_PENDING_ACCEPTANCE, TASK_TERMINAL, Task, TaskCandidate
+from models_db import CAND_PENDING, TASK_NEEDS_INFO, TASK_PENDING_ACCEPTANCE, TASK_TERMINAL, Task, TaskCandidate, TaskStatusLog
 
 # 日报几点发（北京时间）。08 点前入队会提前发出去，所以要卡这个点。
 SEND_HOUR = int(os.getenv("DIGEST_SEND_HOUR", "9"))
@@ -49,6 +49,8 @@ INFO_REMINDER_DELAY = timedelta(hours=1)
 INFO_REMINDER_KIND = "needs_info"
 INFO_REMINDER_PREFIX = "NEEDS_INFO:"
 TASK_INFO_KIND = "task_info"
+ACCEPTANCE_KIND = "review_reminder"
+ACCEPTANCE_HINT = "交付物待验收，请查看任务卡"
 
 
 def info_reminders_enabled() -> bool:
@@ -288,7 +290,8 @@ def overdue_key(task, day: str, recipient: str) -> str:
     带日期而不是「第几次」：同一天 Worker 跑 60 轮也只会有一条（唯一约束），
     换一天才可能再发，配合 2 工作日节流正好。
     """
-    return f"OVERDUE:{task.uid}:{day}:{recipient}"
+    period = f"{_deadline_stamp(task)}:{day.replace('-', '')}" if task.deadline_changed_at else day
+    return f"OVERDUE:{task.uid}:{period}:{recipient}"
 
 
 def is_workday(day) -> bool:
@@ -388,7 +391,10 @@ def plan_overdue_reminders(now: Optional[datetime] = None,
         deadline = _aware(task.deadline_at)
         if deadline is None or deadline >= now:
             continue
-        if not should_remind_overdue(now, last_sent.get(task.uid), interval_workdays):
+        previous = last_sent.get(task.uid)
+        if previous and task.deadline_changed_at and previous < task.deadline_changed_at:
+            previous = None
+        if not should_remind_overdue(now, previous, interval_workdays):
             continue
 
         days = max(0, (now - deadline).days)
@@ -412,4 +418,36 @@ def plan_task_info_reminders(now: datetime, last_sent=None) -> List[Reminder]:
             key = f"TASK_INFO:{task.uid}:{now:%Y-%m-%d}:{recipient}"
             reminders.append(Reminder(TASK_INFO_KIND, task, recipient, key,
                                        "请补充" + "、".join(task.missing_info)))
+    return reminders
+
+
+def acceptance_reminders_enabled() -> bool:
+    return os.getenv("ACCEPTANCE_REMINDER_ENABLED", "0").strip() == "1"
+
+
+def acceptance_reminders_for(task: Task, submission: TaskStatusLog, now: datetime) -> List[Reminder]:
+    """同一验收轮次、同一工作日，每位有验收权的人最多一条。"""
+    from events import recipients
+
+    day = _aware(now).date()
+    return [
+        Reminder(ACCEPTANCE_KIND, task, person,
+                 f"ACCEPTANCE:{task.uid}:{submission.id}:{day}:{person}", ACCEPTANCE_HINT)
+        for person in recipients(task, "submit")
+    ]
+
+
+def plan_acceptance_reminders(now: datetime) -> List[Reminder]:
+    if not acceptance_reminders_enabled() or in_quiet_hours(now) or not is_workday(_aware(now).date()):
+        return []
+    last_sent = repo.last_task_reminder_sent_times(ACCEPTANCE_KIND)
+    reminders = []
+    for task, submission in repo.pending_acceptance_rounds():
+        last = last_sent.get(task.uid)
+        if last is not None and last >= submission.created_at:
+            due = should_remind_overdue(now, last, interval_workdays=2)
+        else:
+            due = should_remind_overdue(now, submission.created_at, interval_workdays=1)
+        if due:
+            reminders.extend(acceptance_reminders_for(task, submission, now))
     return reminders

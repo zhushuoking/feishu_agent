@@ -46,13 +46,13 @@ def test_candidate_card_has_required_structure(database):
     assert isinstance(card["elements"], list) and card["elements"]
 
 
-def test_candidate_card_has_two_buttons_carrying_uid(database):
+def test_candidate_card_buttons_carry_uid(database):
     cand = save_one()
     buttons = _buttons(cards.build_candidate_card(cand))
 
-    assert len(buttons) == 2
+    assert len(buttons) == 3
     acts = {b["value"]["act"] for b in buttons}
-    assert acts == {cards.ACTION_CONFIRM, cards.ACTION_REJECT}
+    assert acts == {cards.ACTION_CONFIRM, cards.ACTION_EDIT, cards.ACTION_REJECT}
     # 每个按钮都必须带 candidate_uid，否则回调不知道操作谁
     for b in buttons:
         assert b["value"]["cid"] == cand.uid

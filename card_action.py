@@ -21,10 +21,11 @@ from dataclasses import dataclass
 from typing import Any, Dict, Optional
 
 import cards
+import deadline_approval
 import events
-import native_task
 import permissions
 import repo
+import weekly_reports
 from models_db import CAND_CONFIRMED, CAND_EXPIRED, CAND_REJECTED
 
 _STALE_REASON = {
@@ -46,7 +47,8 @@ class Outcome:
 
 def process(action: str, cid: str = "", operator_open_id: str = "",
             tid: str = "", ver: Optional[int] = None,
-            pub: bool = False, message_id: str = "") -> Outcome:
+            pub: bool = False, message_id: str = "",
+            form_values: Optional[Dict[str, Any]] = None) -> Outcome:
     """执行按钮动作。
 
     cid = 候选 uid（确认/忽略），tid = 任务 uid（状态流转）。
@@ -56,11 +58,22 @@ def process(action: str, cid: str = "", operator_open_id: str = "",
     公共卡必须还公共卡（一张卡多人看，不能变成某个人的私人视角），
     私聊卡才按点击者的权限重新渲染。
     """
+    if action in (weekly_reports.APPROVE, weekly_reports.REJECT):
+        ok, message = weekly_reports.decide(
+            cid, operator_open_id, approve=action == weekly_reports.APPROVE,
+        )
+        return Outcome("success" if ok else "warning", message, None, ok=ok)
+    if action in (deadline_approval.APPROVE, deadline_approval.REJECT):
+        ok, message, card = deadline_approval.decide(cid, operator_open_id,
+                                                      approve=action == deadline_approval.APPROVE)
+        if ok:
+            events.flush_async()
+        return Outcome("success" if ok else "warning", message, card, ok=ok)
     if tid:
         return _process_task(action, tid, operator_open_id, ver, pub)
 
     try:
-        return _process_candidate(action, cid, operator_open_id, message_id)
+        return _process_candidate(action, cid, operator_open_id, message_id, form_values)
     except repo.CandidateActionError as exc:
         # 只给点击者提示，授权人仍可使用原卡。
         print(f"[CARD] 候选操作拒绝 cid={cid[:8]} operator={operator_open_id[:12]} 原因={exc}")
@@ -68,7 +81,8 @@ def process(action: str, cid: str = "", operator_open_id: str = "",
 
 
 def _process_candidate(action: str, cid: str, operator_open_id: str,
-                       message_id: str = "") -> Outcome:
+                       message_id: str = "",
+                       form_values: Optional[Dict[str, Any]] = None) -> Outcome:
     if not cid:
         return Outcome(
             "error", "卡片数据不完整，请联系管理员",
@@ -84,8 +98,27 @@ def _process_candidate(action: str, cid: str, operator_open_id: str,
             ok=False,
         )
 
-    if action == cards.ACTION_CONFIRM:
-        task = repo.confirm_candidate(cid, operator_open_id=operator_open_id)
+    if action in (cards.ACTION_EDIT, cards.ACTION_EDIT_BACK):
+        if not repo.candidate_is_editable(cand, operator_open_id):
+            reason = _STALE_REASON.get(cand.status, "这条候选已经不在待确认状态")
+            return Outcome("warning", reason, cards.build_stale_card(cand, reason), ok=False)
+        if action == cards.ACTION_EDIT_BACK:
+            return Outcome("info", "已返回确认卡", cards.build_candidate_card(cand))
+        if message_id:
+            threading.Thread(
+                target=_show_candidate_editor, args=(cand.uid, operator_open_id, message_id),
+                name="candidate-edit", daemon=True,
+            ).start()
+            return Outcome("info", "正在打开修改表单", None)
+        return Outcome("info", "请核对任务信息", cards.build_candidate_edit_card(cand, operator_open_id))
+
+    if action in (cards.ACTION_CONFIRM, cards.ACTION_EDIT_CONFIRM):
+        edit_form = None
+        if action == cards.ACTION_EDIT_CONFIRM:
+            if not isinstance(form_values, dict):
+                raise repo.CandidateActionError("未收到完整的候选表单，请重新打开修改")
+            edit_form = form_values
+        task = repo.confirm_candidate(cid, operator_open_id=operator_open_id, edit_form=edit_form)
         if task is None:
             # 抢占失败：已确认 / 已驳回 / 已过期
             fresh = repo.get_candidate(cid) or cand
@@ -108,10 +141,6 @@ def _process_candidate(action: str, cid: str, operator_open_id: str,
         # 放后台线程发，回调本身必须秒回（飞书 3 秒不响应会重推）。
         _push_task_card_async(task)
         _reply_task_created_async(cand.message_id, task)
-        try:
-            native_task.on_created_async(task)
-        except Exception as exc:
-            print(f"[NATIVE TASK] {task.uid} 启动同步失败：{exc}")
         # 日历同步：确认建单后去应用主日历建一个「截止前 15 分钟」的占用块。
         # 内部自带开关和后台线程，没开权限时这一行等于什么都没做。
         try:
@@ -142,6 +171,23 @@ def _process_candidate(action: str, cid: str, operator_open_id: str,
         None,
         ok=False,
     )
+
+
+def _show_candidate_editor(cid: str, operator_open_id: str, message_id: str) -> None:
+    import feishu_api
+
+    try:
+        cand = repo.get_candidate(cid)
+        if cand is None or not repo.candidate_is_editable(cand, operator_open_id):
+            return
+        members = feishu_api.list_group_member_ids(cand.chat_id)
+        cand = repo.get_candidate(cid)
+        if cand is not None and repo.candidate_is_editable(cand, operator_open_id):
+            feishu_api.update_card(message_id, cards.build_candidate_edit_card(cand, operator_open_id, members))
+    except repo.CandidateActionError:
+        return
+    except Exception as exc:
+        print(f"[CARD] 打开候选编辑表单失败 cid={cid[:8]}：{type(exc).__name__}")
 
 
 def _process_task(action: str, tid: str, operator_open_id: str,
@@ -289,7 +335,8 @@ def handle(event: Any):
         context = getattr(data, "context", None)
         message_id = getattr(context, "open_message_id", "") or ""
         return _to_response(process(action, cid, operator, tid=tid, ver=ver, pub=pub,
-                                    message_id=message_id))
+                                    message_id=message_id,
+                                    form_values=getattr(action_obj, "form_value", None)))
     except Exception as exc:
         print(f"[CARD] 回调处理异常：{type(exc).__name__}: {exc}")
         try:

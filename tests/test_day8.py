@@ -8,9 +8,12 @@
 4. 外键真的生效（SQLite 默认是关的）
 """
 
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
+from threading import Barrier
 
 import pytest
+from sqlalchemy import inspect
 from sqlalchemy.exc import IntegrityError
 
 import db
@@ -33,6 +36,24 @@ def database(tmp_path):
     db.init_db()
     yield path
     db.get_engine().dispose()
+
+
+def test_concurrent_initialization_upgrades_old_schema_once(database):
+    engine = db.get_engine()
+    with engine.begin() as connection:
+        connection.exec_driver_sql("ALTER TABLE task_status_log DROP COLUMN task_version")
+    ready = Barrier(2, timeout=5)
+
+    def initialize():
+        ready.wait()
+        db.init_db()
+
+    with ThreadPoolExecutor(max_workers=2) as threads:
+        futures = [threads.submit(initialize) for _ in range(2)]
+        for future in futures:
+            future.result(timeout=10)
+    columns = [column["name"] for column in inspect(engine).get_columns("task_status_log")]
+    assert columns.count("task_version") == 1
 
 
 def _cmd(**overrides) -> MessageCommand:

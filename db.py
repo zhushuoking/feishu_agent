@@ -130,7 +130,7 @@ def session_scope():
         session.close()
 
 
-def _upgrade(engine: Engine) -> None:
+def _upgrade(connection) -> None:
     """给已经存在的表补新列。
 
     create_all 只建不改：老库里 notify_outbox 不会有后来加的 task_uid 列，
@@ -141,52 +141,51 @@ def _upgrade(engine: Engine) -> None:
     拿来应付首期改表足够了。真上生产还是要 Alembic —— 这里只保证
     「升级代码不会让老数据打不开」。
     """
-    from sqlalchemy import inspect, text
+    from sqlalchemy import inspect
 
-    inspector = inspect(engine)
-    tables = set(inspector.get_table_names())
-    if "task" in tables and "completion_note" not in {
-        column["name"] for column in inspector.get_columns("task")
-    }:
-        with engine.begin() as conn:
-            conn.execute(text("ALTER TABLE task ADD COLUMN completion_note TEXT"))
-    if "task" in tables and "review_note" not in {
-        column["name"] for column in inspector.get_columns("task")
-    }:
-        with engine.begin() as conn:
-            conn.execute(text("ALTER TABLE task ADD COLUMN review_note TEXT"))
-    if "task_calendar_event" in tables:
-        have_calendar = {c["name"] for c in inspector.get_columns("task_calendar_event")}
-        with engine.begin() as conn:
-            for name, ddl in {
-                "synced_version": "INTEGER NOT NULL DEFAULT 0",
-                "retry_at": "VARCHAR",
-                "request_body": "TEXT",
-                "sync_mode": "VARCHAR(16) NOT NULL DEFAULT 'application'",
-            }.items():
-                if name not in have_calendar:
-                    conn.execute(text(f"ALTER TABLE task_calendar_event ADD COLUMN {name} {ddl}"))
-    if "task" in tables and "reviewer_open_id" not in {
-        column["name"] for column in inspector.get_columns("task")
-    }:
-        with engine.begin() as conn:
-            conn.execute(text("ALTER TABLE task ADD COLUMN reviewer_open_id VARCHAR(64)"))
-    if "notify_outbox" not in tables:
-        return
-
-    have = {c["name"] for c in inspector.get_columns("notify_outbox")}
     wanted = {
-        "task_uid": "VARCHAR(32)",
-        "task_version": "INTEGER DEFAULT 0",
+        "task": {
+            "completion_note": "TEXT",
+            "review_note": "TEXT",
+            "reviewer_open_id": "VARCHAR(64)",
+            "primary_owner_open_id": "VARCHAR(64)",
+            "deadline_changed_at": "VARCHAR",
+        },
+        "task_calendar_event": {
+            "synced_version": "INTEGER NOT NULL DEFAULT 0",
+            "retry_at": "VARCHAR",
+            "request_body": "TEXT",
+            "sync_mode": "VARCHAR(16) NOT NULL DEFAULT 'application'",
+        },
+        "task_status_log": {"task_version": "INTEGER"},
+        "notify_outbox": {
+            "task_uid": "VARCHAR(32)",
+            "task_version": "INTEGER DEFAULT 0",
+            "first_attempt_at": "VARCHAR",
+            "external_id": "VARCHAR(64)",
+        },
     }
-    missing = [(name, ddl) for name, ddl in wanted.items() if name not in have]
-    if not missing:
-        return
-
-    with engine.begin() as conn:
-        for name, ddl in missing:
-            conn.execute(text(f"ALTER TABLE notify_outbox ADD COLUMN {name} {ddl}"))
-            print(f"[DB] 已补列 notify_outbox.{name}")
+    inspector = inspect(connection)
+    for table, columns in wanted.items():
+        have = {column["name"] for column in inspector.get_columns(table)}
+        for name, ddl in columns.items():
+            if name not in have:
+                connection.exec_driver_sql(f"ALTER TABLE {table} ADD COLUMN {name} {ddl}")
+                if table == "task_status_log" and name == "task_version":
+                    # 只给流水完整的旧任务补版本。部分历史记录无法可靠映射回任务版本。
+                    connection.exec_driver_sql("""
+                        WITH history AS (
+                            SELECT log.id, task.version AS current_version,
+                                   row_number() OVER (PARTITION BY log.task_id ORDER BY log.id) AS version,
+                                   count(*) OVER (PARTITION BY log.task_id) AS log_count
+                            FROM task_status_log AS log JOIN task ON task.id = log.task_id
+                        )
+                        UPDATE task_status_log
+                        SET task_version = history.version
+                        FROM history
+                        WHERE task_status_log.id = history.id
+                          AND history.log_count = history.current_version
+                    """)
 
 
 def init_db(db_path: Optional[str] = None) -> None:
@@ -196,8 +195,11 @@ def init_db(db_path: Optional[str] = None) -> None:
     import models_db  # noqa: F401  触发 ORM 类注册到 Base.metadata
 
     engine = get_engine()
-    Base.metadata.create_all(engine)
-    _upgrade(engine)
+    # 接入进程和 Worker 同时启动时，后一个进程应在拿到写锁后再检查列。
+    with engine.begin() as connection:
+        connection.exec_driver_sql("BEGIN IMMEDIATE")
+        Base.metadata.create_all(connection)
+        _upgrade(connection)
     _backfill_information_status()
 
 
@@ -219,7 +221,8 @@ def _backfill_information_status() -> None:
                 .execution_options(synchronize_session=False))
             if changed.rowcount:
                 session.add(TaskStatusLog(task_id=task.id, from_status=TASK_TODO,
-                                          to_status=TASK_NEEDS_INFO, operator_open_id=None,
+                                          to_status=TASK_NEEDS_INFO, task_version=task.version + 1,
+                                          operator_open_id=None,
                                           reason="历史任务字段校验：待补充" + "、".join(task.missing_info),
                                           created_at=now()))
 
