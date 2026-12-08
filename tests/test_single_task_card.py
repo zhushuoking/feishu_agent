@@ -122,6 +122,62 @@ def test_queued_old_state_notification_is_skipped_after_new_state(database):
     assert not worker._refresh_reminder(old_event, db.now())
 
 
+def test_latest_completion_note_is_delivered_once_in_the_same_round(database, monkeypatch):
+    now = db.now().replace(hour=10)
+    monkeypatch.setattr(db, "now", lambda: now)
+    task = make_task()
+    first = repo.transition_task(task.uid, "submit", OWNER, note="初次提交")
+    latest = repo.transition_task(task.uid, "submit", OWNER, note="更新后的交付物")
+    delivered = []
+
+    def send(row):
+        delivered.append(row)
+        return True
+
+    assert worker.drain_outbox(now, sender=send)["sent"] == 1
+    assert worker.drain_outbox(now, sender=send)["sent"] == 0
+    notice, = delivered
+    assert f":submit:{first.task.version}:" in notice.dedupe_key
+    assert notice.task_version == latest.task.version
+    assert "更新后的交付物" in notice.payload and "等你验收" in notice.payload
+
+
+def test_reopened_acceptance_round_does_not_deliver_previous_notice(task, monkeypatch):
+    now = db.now().replace(hour=10)
+    monkeypatch.setattr(db, "now", lambda: now)
+    repo.transition_task(task.uid, "submit", OWNER, note="初稿")
+    first, = repo.list_notifications()
+    repo.transition_task(task.uid, "reject", CREATOR, note="请修改")
+    repo.transition_task(task.uid, "submit", OWNER, note="修订稿")
+    assert not worker._refresh_reminder(first, now)
+    new_notice, = [row for row in repo.list_notifications()
+                   if ":submit:" in row.dedupe_key and row.uid != first.uid]
+    assert worker._refresh_reminder(new_notice, now)
+
+
+def test_legacy_pending_notice_uses_new_completion_note_after_upgrade(task):
+    repo.transition_task(task.uid, "submit", OWNER, note="升级前的交付物")
+    notice, = repo.list_notifications()
+    with db.get_engine().begin() as connection:
+        connection.exec_driver_sql("ALTER TABLE task_status_log DROP COLUMN task_version")
+    db.init_db()
+    repo.transition_task(task.uid, "submit", OWNER, note="升级后的交付物")
+    assert worker._refresh_reminder(notice, db.now())
+    assert "升级后的交付物" in notice.payload
+
+
+def test_transition_rolls_back_when_notification_cannot_be_enqueued(task, monkeypatch):
+    def unavailable(*args, **kwargs):
+        raise RuntimeError("outbox unavailable")
+
+    monkeypatch.setattr(repo, "enqueue_notification", unavailable)
+    with pytest.raises(RuntimeError, match="outbox unavailable"):
+        repo.transition_task(task.uid, "submit", OWNER)
+    fresh = repo.get_task(task.uid)
+    assert (fresh.status, fresh.version) == (task.status, task.version)
+    assert len(repo.list_task_logs(task.uid)) == 1
+
+
 def test_blocked_task_can_submit_for_acceptance(database):
     task = make_task(status=TASK_BLOCKED)
     result = repo.transition_task(task.uid, "submit", OWNER, note="阻塞已解决，交付完成")

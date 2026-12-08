@@ -14,6 +14,7 @@ from datetime import datetime, timedelta
 
 import pytest
 
+import cards
 import db
 import notify
 import repo
@@ -66,7 +67,9 @@ def test_info_reminder_is_private_actionable_and_sent_once(
     card = json.loads(row.payload)
     values = [button["value"] for element in card["elements"]
               for button in element.get("actions", [])]
-    assert {value["act"] for value in values} == {"confirm", "reject"}
+    assert {value["act"] for value in values} == {
+        cards.ACTION_CONFIRM, cards.ACTION_EDIT, cards.ACTION_REJECT,
+    }
     assert {value["cid"] for value in values} == {cand.uid}
 
 

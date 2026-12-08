@@ -17,6 +17,12 @@ MissingField = Literal[
 DeadlineStatus = Literal["resolved", "unresolved", "missing"]
 
 MAX_TASKS_PER_MESSAGE = 10
+CANDIDATE_DEADLINE_FORMAT = "%Y-%m-%d %H:%M"
+CANDIDATE_EDIT_TEXT_FIELDS = {
+    "title": ("任务标题", 200),
+    "deliverable": ("交付物", 1000),
+    "acceptance_criteria": ("验收标准", 1000),
+}
 
 
 class ExtractedTask(BaseModel):

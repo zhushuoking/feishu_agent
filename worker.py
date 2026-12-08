@@ -38,9 +38,13 @@ load_dotenv()
 
 import cards
 import db
+import deadline_approval
+import events
+import native_task
 import notify
 import permissions
 import repo
+import weekly_reports
 from models_db import CAND_PENDING, TASK_NEEDS_INFO, TASK_PENDING_ACCEPTANCE, TASK_TERMINAL
 
 DEFAULT_INTERVAL = int(os.getenv("WORKER_INTERVAL_SECONDS", "60"))
@@ -49,6 +53,11 @@ DEFAULT_INTERVAL = int(os.getenv("WORKER_INTERVAL_SECONDS", "60"))
 def _default_sender(row) -> bool:
     """真正发出去的那一步。延迟 import：单测里不需要飞书 SDK。"""
     import feishu_api
+
+    if row.kind == events.ATTACHMENT_KIND:
+        return bool(feishu_api.forward_message_to_user(
+            row.payload, row.receive_id, message_key=row.dedupe_key,
+        ))
 
     card = json.loads(row.payload)
     if row.task_uid and row.receive_id_type == "open_id":
@@ -60,15 +69,19 @@ def _default_sender(row) -> bool:
             card = cards.build_task_card(task, row.receive_id)
         if not feishu_api.upsert_task_card(task, row.receive_id, card):
             return False
-        if row.kind in ("task_event", notify.KIND_DUE, notify.KIND_OVERDUE, notify.TASK_INFO_KIND):
+        if row.kind in ("task_event", notify.KIND_DUE, notify.KIND_OVERDUE, notify.TASK_INFO_KIND,
+                        notify.ACCEPTANCE_KIND):
             from state_machine import STATUS_LABELS
             label = {notify.KIND_DUE: "到期提醒", notify.KIND_OVERDUE: "逾期提醒",
-                     notify.TASK_INFO_KIND: "待补充提醒"}.get(row.kind, STATUS_LABELS.get(task.status, task.status))
+                     notify.TASK_INFO_KIND: "待补充提醒",
+                     notify.ACCEPTANCE_KIND: "待验收提醒"}.get(row.kind, STATUS_LABELS.get(task.status, task.status))
             return bool(feishu_api.send_text_to_user(
                 row.receive_id, f"{task.title}｜{label}",
                 message_key=row.dedupe_key,
             ))
         return True
+    if row.kind == weekly_reports.PUBLISH:
+        return bool(feishu_api.send_card_to_chat(row.receive_id, card, message_key=row.dedupe_key))
     if row.receive_id_type == "chat_id":
         message_id = feishu_api.send_card_to_chat(row.receive_id, card)
         viewer = ""                      # 群卡是公共视角
@@ -106,11 +119,25 @@ def _remember_card(row, message_id: str, viewer_open_id: str = "") -> None:
 
 def _refresh_reminder(row, now: datetime) -> bool:
     """发送前按最新业务状态复核，并重建可能已过时的卡片。"""
+    if row.kind in (deadline_approval.REQUEST_NOTICE, deadline_approval.RESULT_NOTICE):
+        return deadline_approval.valid_delivery(row, now)
     if row.kind == "task_event":
-        task = repo.get_task(row.task_uid)
-        if (task is None or not permissions.chat_enabled(task.chat_id)
-                or row.task_version != task.version):
+        return events.refresh_delivery(row)
+    if row.kind == events.ATTACHMENT_KIND:
+        return events.valid_attachment_delivery(row)
+    if row.kind == notify.ACCEPTANCE_KIND:
+        if not notify.acceptance_reminders_enabled() or not notify.is_workday(notify._aware(now).date()):
             return False
+        rounds = repo.pending_acceptance_rounds(row.task_uid) if row.task_uid else []
+        if not rounds:
+            return False
+        task, submission = rounds[0]
+        if not any(item.dedupe_key == row.dedupe_key and item.receive_id == row.receive_id
+                   for item in notify.acceptance_reminders_for(task, submission, now)):
+            return False
+        row.payload = cards.card_to_content(cards.build_task_card(task, row.receive_id,
+                                                                  hint=notify.ACCEPTANCE_HINT))
+        row.task_version = task.version
     if row.kind == notify.TASK_INFO_KIND:
         task = repo.get_task(row.task_uid)
         if (os.getenv("TASK_INFO_REMINDER_ENABLED", "1") == "0"
@@ -165,6 +192,9 @@ def _refresh_reminder(row, now: datetime) -> bool:
             if (deadline >= now or not notify.is_workday(now.date())
                     or row.receive_id not in {*task.owner_open_ids, task.creator_open_id}):
                 return False
+            if task.deadline_changed_at and row.dedupe_key != notify.overdue_key(
+                    task, notify._aware(row.scheduled_at).date().isoformat(), row.receive_id):
+                return False
             hint = "任务已逾期，请反馈进展"
         row.payload = cards.card_to_content(cards.build_task_card(task, row.receive_id, hint=hint))
         row.task_uid = task.uid
@@ -209,10 +239,18 @@ def _drain_outbox(now: Optional[datetime] = None,
         stats["quiet"] = 1
         return stats
 
-    rows = repo.claim_pending_notifications(now, limit)
+    rows = repo.claim_pending_notifications(
+        now, limit, exclude_kinds=() if native_task.enabled() else native_task.KINDS,
+    )
     send = sender or _default_sender
 
     for row in rows:
+        if row.kind in native_task.KINDS:
+            if dry_run:
+                print(f"  [DRY ] {row.dedupe_key}")
+            else:
+                stats[native_task.DELIVERIES[row.kind](row)] += 1
+            continue
         if row.kind == notify.INFO_REMINDER_KIND:
             candidate_uid = row.dedupe_key.removeprefix(notify.INFO_REMINDER_PREFIX)
             if not notify.info_reminders_enabled() or not notify.candidate_needs_info(
@@ -222,7 +260,11 @@ def _drain_outbox(now: Optional[datetime] = None,
                     repo.mark_notification_skipped(row.uid, "候选已处理或补充提醒已关闭")
                 stats["skipped"] += 1
                 continue
-        if notify.is_too_late(row.scheduled_at, now):
+        weekly = row.kind in (weekly_reports.PREVIEW, weekly_reports.PUBLISH)
+        durable_notice = weekly or row.kind in (
+            deadline_approval.REQUEST_NOTICE, deadline_approval.RESULT_NOTICE, events.ATTACHMENT_KIND,
+        )
+        if not durable_notice and notify.is_too_late(row.scheduled_at, now):
             if not dry_run:
                 repo.mark_notification_skipped(row.uid, "超过补发时限，不再打扰")
             stats["skipped"] += 1
@@ -230,7 +272,8 @@ def _drain_outbox(now: Optional[datetime] = None,
                   f"已经太晚")
             continue
 
-        if not _refresh_reminder(row, now):
+        valid = weekly_reports.valid_delivery(row, now) if weekly else _refresh_reminder(row, now)
+        if not valid:
             if not dry_run:
                 repo.mark_notification_skipped(row.uid, "任务状态或提醒条件已改变")
             stats["skipped"] += 1
@@ -241,6 +284,12 @@ def _drain_outbox(now: Optional[datetime] = None,
                   f"({len(row.payload)} 字节)")
             continue
 
+        if row.kind == weekly_reports.PUBLISH:
+            if row.first_attempt_at is not None:
+                repo.mark_notification_failed(row.uid, "上次周报发送结果待核查", max_attempts=1)
+                stats["failed"] += 1
+                continue
+            repo.note_notification_attempt(row.uid, now)
         try:
             ok = bool(send(row))
             error = "" if ok else "发送返回失败（凭证/可用范围/会话可能有问题）"
@@ -252,7 +301,9 @@ def _drain_outbox(now: Optional[datetime] = None,
             stats["sent"] += 1
             print(f"  [SENT] {row.dedupe_key} → {row.receive_id[:12]}…")
         else:
-            status = repo.mark_notification_failed(row.uid, error)
+            status = repo.mark_notification_failed(
+                row.uid, error, max_attempts=1 if row.kind == weekly_reports.PUBLISH else 3,
+            )
             stats["failed"] += 1
             print(f"  [FAIL] {row.dedupe_key} 第 {row.attempts + 1} 次：{error} "
                   f"→ {status}")
@@ -366,6 +417,10 @@ def tick(now: Optional[datetime] = None, dry_run: bool = False,
         )
 
     stats["info"] = _enqueue_info_reminders(now, dry_run)
+    stats["acceptance"] = _enqueue_reminders(
+        notify.plan_acceptance_reminders(now), now, dry_run, "待验收提醒",
+    )
+    stats["weekly"] = weekly_reports.plan(now, dry_run=dry_run)
     stats["task_info"] = 0
     if os.getenv("TASK_INFO_REMINDER_ENABLED", "1") != "0" and not notify.in_quiet_hours(now):
         stats["task_info"] = _enqueue_reminders(
@@ -386,6 +441,14 @@ def tick(now: Optional[datetime] = None, dry_run: bool = False,
         stats["calendar_failed"] = calendar["failed"]
     except Exception as exc:
         print(f"[CAL] 定时同步异常：{type(exc).__name__}: {exc}")
+    if not dry_run:
+        import local_feishu_tables
+        local_feishu_tables.tick()
+    if not dry_run and os.getenv('MEETING_ENABLED','0')=='1':
+        from meeting import Ledger, SDKTable
+        from meeting_jobs import tick as meeting_tick
+        import feishu_api
+        meeting_tick(Ledger(os.environ['MEETING_DB']), SDKTable(), feishu_api.send_text_to_user)
     return stats
 
 
@@ -423,12 +486,16 @@ def main() -> None:
     print(f"到期提醒：{'开' if notify.due_reminders_enabled() else '关'}（前 24 小时）　"
           f"逾期提醒：{'开' if notify.overdue_reminders_enabled() else '关'}"
           f"（每 {notify.OVERDUE_INTERVAL_WORKDAYS} 个工作日）")
+    print(f"待验收提醒：{'开' if notify.acceptance_reminders_enabled() else '关'}")
+    print(f"项目周报：{'开' if weekly_reports.enabled() else '关'}")
 
     if args.once:
         stats = tick(fixed_now, dry_run=args.dry_run, force_plan=args.force_plan)
         print(f"本轮：过期候选 {stats['expired']}　日报 {stats['digests']} 条 "
               f"（入队 {stats['enqueued']}）　到期提醒 {stats['due']}　"
-              f"逾期提醒 {stats['overdue']}　待补充 {stats['info']}　发送 {stats['sent']}　"
+              f"逾期提醒 {stats['overdue']}　待补充 {stats['info']}　"
+              f"待验收 {stats['acceptance']}　发送 {stats['sent']}　"
+              f"新周报 {stats['weekly']}　"
               f"失败 {stats['failed']}　放弃 {stats['skipped']}"
               f"　日历检查 {stats.get('calendar_checked', 0)}　日历失败 {stats.get('calendar_failed', 0)}"
               + ("　（免打扰时段，跳过发送）" if stats["quiet"] else ""))
@@ -441,7 +508,8 @@ def main() -> None:
                 print(f"[{db.now():%H:%M:%S}] 过期 {stats['expired']}　"
                       f"日报 {stats['digests']}　入队 {stats['enqueued']}　"
                       f"到期 {stats['due']}　逾期 {stats['overdue']}　待补充 {stats['info']}　"
-                      f"发送 {stats['sent']}　失败 {stats['failed']}　"
+                      f"待验收 {stats['acceptance']}　发送 {stats['sent']}　失败 {stats['failed']}　"
+                      f"新周报 {stats['weekly']}　"
                       f"日历检查 {stats.get('calendar_checked', 0)}　日历失败 {stats.get('calendar_failed', 0)}")
         except Exception as exc:  # 一轮出错不能让 Worker 死掉
             print(f"[ERROR] tick 失败：{type(exc).__name__}: {exc}")

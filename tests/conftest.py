@@ -41,6 +41,7 @@ def _no_live_delivery(monkeypatch):
     # Day 16：建单和状态流转会起线程去调飞书日历接口，单测一律关掉。
     # 日历逻辑本身在 tests/test_calendar_sync.py 里用注入假 api 单独验。
     monkeypatch.setenv("CALENDAR_SYNC_ENABLED", "0")
+    monkeypatch.setenv("FEISHU_NATIVE_TASK_ENABLED", "0")
 
 
 @pytest.fixture()

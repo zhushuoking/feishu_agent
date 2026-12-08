@@ -7,27 +7,30 @@
 3. 后面换 PostgreSQL 时，改的是 db.py 一行，不是全项目
 """
 
+import os
+import re
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import List, Optional
 
-from sqlalchemy import and_, func, or_, select, update
+from sqlalchemy import and_, func, or_, select, text, update
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 import db
+import native_task
 import permissions
 import state_machine
-from models import MessageCommand
+from models import MessageCommand, TZ_SHANGHAI
 from models_db import (
     CAL_CREATED, CAL_DELETED, CAL_FAILED, CAL_PENDING, CAL_SKIPPED,
     CAND_CONFIRMED, CAND_EXPIRED, CAND_PENDING, CAND_REJECTED,
     NOTIFY_FAILED, NOTIFY_PENDING, NOTIFY_SENT, NOTIFY_SKIPPED,
     TASK_DONE, TASK_NEEDS_INFO, TASK_PENDING_ACCEPTANCE, TASK_TERMINAL, TASK_TODO,
-    NotificationOutbox, PersonalCalendarEvent, Task, TaskAssignee, TaskCalendarEvent, TaskCandidate,
+    NotificationOutbox, PersonalCalendarEvent, Task, TaskAssignee, TaskAttachment, TaskCalendarEvent, TaskCandidate,
     TaskCard, TaskStatusLog,
 )
-from schemas import TaskRecognition
+from schemas import CANDIDATE_DEADLINE_FORMAT, CANDIDATE_EDIT_TEXT_FIELDS, TaskRecognition
 
 # 候选默认存活时间（设计文档默认配置：72 小时）
 DEFAULT_CANDIDATE_TTL_HOURS = 72
@@ -183,6 +186,52 @@ class CandidateActionError(ValueError):
     """候选动作被拒绝；事务回滚，提示可直接展示给操作人。"""
 
 
+def _valid_open_id(value) -> bool:
+    return isinstance(value, str) and re.fullmatch(r"ou_[A-Za-z0-9_-]{1,61}", value) is not None
+
+
+def _edited_task_fields(cand, form: dict) -> dict:
+    if not isinstance(form, dict) or "title" not in form:
+        raise CandidateActionError("未收到完整的候选表单，请重新打开修改")
+    fields = {}
+    for name, (label, limit) in CANDIDATE_EDIT_TEXT_FIELDS.items():
+        if name not in form:
+            continue
+        value = form[name]
+        if not isinstance(value, str) or len(value.strip()) > limit:
+            raise CandidateActionError(f"{label}须为不超过 {limit} 字的文本")
+        fields[name] = value.strip() or None
+    if not fields["title"]:
+        raise CandidateActionError("请填写任务标题")
+    if "deadline" in form:
+        value = form["deadline"]
+        if not isinstance(value, str):
+            raise CandidateActionError("截止时间请填写 YYYY-MM-DD HH:MM（北京时间）")
+        text = value.strip()
+        stored = cand.deadline_at.strftime(CANDIDATE_DEADLINE_FORMAT) if cand.deadline_at else ""
+        if text != stored:
+            try:
+                deadline_at = datetime.strptime(text, CANDIDATE_DEADLINE_FORMAT) if text else None
+                if deadline_at and deadline_at.strftime(CANDIDATE_DEADLINE_FORMAT) != text:
+                    raise ValueError("invalid deadline format")
+            except ValueError:
+                raise CandidateActionError("截止时间请填写有效的 YYYY-MM-DD HH:MM（北京时间）") from None
+            fields["deadline_text"] = text or None
+            fields["deadline_at"] = deadline_at.replace(tzinfo=TZ_SHANGHAI) if deadline_at else None
+    return fields
+
+
+def candidate_is_editable(cand: TaskCandidate, operator_open_id: str) -> bool:
+    if not permissions.may_handle_candidate(cand, operator_open_id):
+        raise CandidateActionError("当前账号无权在此群处理这条候选")
+    if cand.status != CAND_PENDING:
+        return False
+    expires_at = cand.expires_at or cand.created_at + timedelta(hours=DEFAULT_CANDIDATE_TTL_HOURS)
+    if expires_at <= db.now():
+        raise CandidateActionError("候选已过期，请重新发起")
+    return True
+
+
 def _claim_candidate(session, uid, operator_open_id, new_status):
     current = db.now()
     # 先取得写锁，同时校验有效期和状态。后续任一校验失败都会回滚这次抢占。
@@ -210,7 +259,8 @@ def reject_candidate(uid: str, operator_open_id: str = "", reason: str = "") -> 
 
 def confirm_candidate(uid: str, operator_open_id: str = "",
                       assignee_open_ids: Optional[List[str]] = None,
-                      reviewer_open_id: Optional[str] = None) -> Optional[Task]:
+                      reviewer_open_id: Optional[str] = None, *,
+                      edit_form: Optional[dict] = None) -> Optional[Task]:
     """人工确认候选 → 生成正式任务，并写第一条状态日志。
 
     可传入补正后的负责人列表。条件更新只让一个调用取得有效的待确认候选。
@@ -225,36 +275,55 @@ def confirm_candidate(uid: str, operator_open_id: str = "",
         owners = assignee_open_ids if assignee_open_ids is not None else list(
             cand.assignee_open_ids or []
         )
-        if not (cand.title or "").strip() or "task_content" in (cand.missing_fields or []):
+        fields = dict(title=cand.title, deliverable=cand.deliverable,
+                      acceptance_criteria=cand.acceptance_criteria,
+                      deadline_text=cand.deadline_text, deadline_at=cand.deadline_at)
+        primary_owner = None
+        if edit_form is not None:
+            fields.update(_edited_task_fields(cand, edit_form))
+            owners = edit_form.get("assignees", owners)
+            if not isinstance(owners, list):
+                raise CandidateActionError("请选择有效的负责人")
+            primary_owner = edit_form.get("primary_owner", "")
+            if primary_owner != "" and not _valid_open_id(primary_owner):
+                raise CandidateActionError("请选择有效的主负责人")
+            reviewer_open_id = edit_form.get("reviewer", "") or None
+            if "reviewer" in edit_form and not isinstance(edit_form["reviewer"], str):
+                raise CandidateActionError("请选择有效的验收人")
+        elif not (cand.title or "").strip() or "task_content" in (cand.missing_fields or []):
             raise CandidateActionError("请先补充任务内容，再确认建单")
         if not (cand.sender_open_id or "").strip():
             raise CandidateActionError("请先补充发起人，再确认建单")
-        if not owners or not all(isinstance(owner, str) and owner.startswith("ou_")
-                                 and owner[3:].strip() and owner == owner.strip() for owner in owners):
+        if (assignee_open_ids is None and "assignees" not in (edit_form or {})
+                and "assignee" in (cand.missing_fields or [])):
+            raise CandidateActionError("负责人身份尚未核实，请补充有效负责人后再确认")
+        if not owners or not all(_valid_open_id(owner) for owner in owners):
             raise CandidateActionError("请先补充有效的负责人，再确认建单")
+        if primary_owner and primary_owner not in owners:
+            raise CandidateActionError("主负责人必须是所选负责人之一")
+        if edit_form is not None and not primary_owner and len(set(owners)) > 1:
+            raise CandidateActionError("有多位负责人时，请指定一位主负责人")
         reviewer = reviewer_open_id if reviewer_open_id is not None else (
             permissions.default_reviewer(cand.chat_id) or cand.sender_open_id
         )
-        if not reviewer.startswith("ou_") or not reviewer[3:].strip() or reviewer != reviewer.strip():
+        if not _valid_open_id(reviewer):
             raise CandidateActionError("请指定有效的验收人")
 
         task = Task(
             uid=_uid(),
             candidate_uid=cand.uid,
             chat_id=cand.chat_id,
-            title=cand.title,
             description=cand.description,
-            deliverable=cand.deliverable,
-            acceptance_criteria=cand.acceptance_criteria,
-            deadline_text=cand.deadline_text,
-            deadline_at=cand.deadline_at,
             priority=cand.priority,
-            status=TASK_TODO if (cand.deliverable or "").strip() and cand.deadline_at else TASK_NEEDS_INFO,
+            status=TASK_TODO if (fields["deliverable"] or "").strip() and fields["deadline_at"] else TASK_NEEDS_INFO,
             version=1,
             creator_open_id=cand.sender_open_id,
             reviewer_open_id=reviewer,
+            primary_owner_open_id=primary_owner or owners[0],
             created_at=current,
             updated_at=current,
+            attachments=[],
+            **fields,
         )
         s.add(task)
         s.flush()
@@ -267,9 +336,18 @@ def confirm_candidate(uid: str, operator_open_id: str = "",
 
         task.logs.append(TaskStatusLog(
             from_status=None, to_status=task.status,
-            operator_open_id=operator_open_id or None, reason="候选确认后建单",
+            task_version=task.version,
+            operator_open_id=operator_open_id or None,
+            reason="修改候选后确认建单" if edit_form is not None else "候选确认后建单",
             created_at=current,
         ))
+        if native_task.enabled():
+            s.add(NotificationOutbox(
+                uid=_uid(), dedupe_key=f"{native_task.KIND}:{task.uid}",
+                kind=native_task.KIND, task_uid=task.uid, task_version=task.version,
+                receive_id=task.chat_id, receive_id_type="chat_id",
+                scheduled_at=current, payload=native_task.serialize_payload(task),
+            ))
 
         # 状态在上面那条条件 UPDATE 里已经改成 confirmed 了，这里不用再改
         s.flush()
@@ -316,6 +394,35 @@ class TransitionResult:
     task: Optional[Task] = None
     message: str = ""
     conflict: bool = False
+
+
+def add_task_attachment(task_uid: str, sender_open_id: str, source_message_id: str,
+                        file_name: str) -> TransitionResult:
+    with db.session_scope() as session:
+        # 和提交验收串行化，避免文件在本轮附件已确定后才被登记。
+        session.execute(text("BEGIN IMMEDIATE"))
+        task = session.scalar(select(Task).where(Task.uid == task_uid))
+        if task is None or not permissions.chat_enabled(task.chat_id):
+            return TransitionResult(False, message="任务不存在或所在群已停用。")
+        if sender_open_id not in task.owner_open_ids:
+            return TransitionResult(False, message="仅任务负责人可以添加交付附件。")
+        if session.scalar(select(TaskAttachment.id).where(
+                TaskAttachment.source_message_id == source_message_id)) is not None:
+            return TransitionResult(False)
+        if task.status == TASK_PENDING_ACCEPTANCE:
+            return TransitionResult(False, message="任务已待验收，退回后可以补交新版附件。")
+        if not state_machine.resolve_action(task.status, "submit")[1].ok:
+            return TransitionResult(False, message="当前状态无法添加交付附件，请先查看任务卡。")
+        session.add(TaskAttachment(
+            task_id=task.id, source_message_id=source_message_id, file_name=file_name,
+        ))
+        task.version += 1
+        task.updated_at = db.now()
+        session.flush()
+        session.refresh(task, ["attachments"])
+
+    sync_task_cards(task.uid, task.version)
+    return TransitionResult(True, task=task, message=f"已添加附件「{file_name}」，提交验收时会随通知发送。")
 
 
 def transition_task(task_uid: str, action: str, operator_open_id: str = "",
@@ -396,12 +503,20 @@ def transition_task(task_uid: str, action: str, operator_open_id: str = "",
                 message="任务状态刚刚被别人改过，请刷新后重试",
             )
 
+        if action == "submit" and from_status != TASK_PENDING_ACCEPTANCE:
+            s.execute(
+                update(TaskAttachment)
+                .where(TaskAttachment.task_id == task.id, TaskAttachment.submission_version.is_(None))
+                .values(submission_version=task.version + 1)
+            )
+
         # 4) 流水：出争议时唯一能还原「谁在什么时候改了什么」的东西
         # reason 优先级：调用方写的备注 > 权限模块附带的原因（如「自验收」）> 动作名
         s.add(TaskStatusLog(
             task_id=task.id,
             from_status=from_status,
             to_status=to_status,
+            task_version=task.version + 1,
             operator_open_id=operator_open_id or None,
             reason=note or perm.reason or state_machine.ACTION_LABELS.get(action, action),
             created_at=current,
@@ -416,39 +531,35 @@ def transition_task(task_uid: str, action: str, operator_open_id: str = "",
             .execution_options(populate_existing=True)
         ).one()
 
-    result = TransitionResult(
-        True, task=task,
-        message=f"{state_machine.STATUS_LABELS.get(from_status, from_status)}"
-                f" → {state_machine.STATUS_LABELS.get(to_status, to_status)}",
-    )
+        result = TransitionResult(
+            True, task=task,
+            message=f"{state_machine.STATUS_LABELS.get(from_status, from_status)}"
+                    f" → {state_machine.STATUS_LABELS.get(to_status, to_status)}",
+        )
+        import events
 
-    _after_task_transition(result, action, from_status, operator_open_id)
+        events.on_transition(result, action, from_status, operator_open_id, session=s)
+        if action == "cancel":
+            native_task.queue_cancellation(s, task, current)
+
+    sync_task_views(task.uid, task.version, action)
     return result
 
 
-def _after_task_transition(result, action: str, from_status: str, operator_open_id: str) -> None:
-    task_uid = result.task.uid
-    # 5) 事件通知：有人动了任务，得让该知道的人知道。
-    # 放在 session 之外调用 —— events 会自己开一个会话写发件箱，
-    # 嵌在同一个事务里会让「建单成功了但通知没入队」变成可能。
-    # 延迟 import：events 依赖 repo，写在这里避免循环导入。
-    try:
-        import events
-        events.on_transition(result, action, from_status, operator_open_id)
-    except Exception as exc:
-        # 通知失败不影响状态已经改成功这个事实，记日志就行
-        print(f"[NOTIFY] 事件通知入队失败：{type(exc).__name__}: {exc}")
-
+def sync_task_cards(task_uid: str, version: int) -> None:
     # 6) 旧卡片同步：把这条任务历史上发出去的卡都刷成最新状态。
     # 回调的响应只改「被点的那一张」，其余卡片还是旧状态 ——
     # 不刷的话，用户翻到上面那张「阻塞」卡会以为任务还卡着。
     # 同样是后台线程：这里可能一次要改十几张卡，不能卡住回调的 3 秒预算。
     try:
         import card_sync
-        card_sync.sync_async(task_uid, result.task.version)
+        card_sync.sync_async(task_uid, version)
     except Exception as exc:
         print(f"[CARD] 卡片同步启动失败：{type(exc).__name__}: {exc}")
 
+
+def sync_task_views(task_uid: str, version: int, action: str) -> None:
+    sync_task_cards(task_uid, version)
     # 7) 日历同步：状态、标题和时间依据最新任务刷新，取消后删除。
     # 日历失败不能影响状态已经改成功这个事实，所以整段包在 try 里。
     try:
@@ -485,6 +596,7 @@ def supplement_task(task_uid: str, operator_open_id: str, *,
             return TransitionResult(False, task=task, message="任务信息已完整，变更要求请按任务变更流程处理")
         new_deliverable = deliverable.strip()[:2000] if deliverable is not None else task.deliverable
         new_deadline = deadline_at if deadline_at is not None else task.deadline_at
+        deadline_changed = new_deadline != task.deadline_at
         if new_deliverable == task.deliverable and new_deadline == task.deadline_at:
             return TransitionResult(True, task=task, message="这些信息已记录")
         status = TASK_TODO if task.owner_open_ids and new_deliverable and new_deadline else TASK_NEEDS_INFO
@@ -498,12 +610,18 @@ def supplement_task(task_uid: str, operator_open_id: str, *,
         if changed.rowcount != 1:
             return TransitionResult(False, conflict=True, message="任务刚刚被更新，请刷新后重试")
         session.add(TaskStatusLog(task_id=task.id, from_status=TASK_NEEDS_INFO, to_status=status,
+                                  task_version=task.version + 1,
                                   operator_open_id=operator_open_id, reason=(note or "人工补充任务信息")[:2000],
                                   created_at=current))
         session.flush()
         task = session.scalars(select(Task).where(Task.uid == task_uid).execution_options(populate_existing=True)).one()
-    result = TransitionResult(True, task=task, message="信息已补齐，可以开始处理" if status == TASK_TODO else "信息已记录，仍需补充" + "、".join(task.missing_info))
-    _after_task_transition(result, "supplement", TASK_NEEDS_INFO, operator_open_id)
+        result = TransitionResult(True, task=task, message="信息已补齐，可以开始处理" if status == TASK_TODO else "信息已记录，仍需补充" + "、".join(task.missing_info))
+        import events
+
+        events.on_transition(result, "supplement", TASK_NEEDS_INFO, operator_open_id, session=session)
+        if deadline_changed:
+            native_task.queue_deadline_update(session, task, current)
+    sync_task_views(task.uid, task.version, "supplement")
     return result
 
 
@@ -674,7 +792,7 @@ def enqueue_notification(dedupe_key: str, receive_id: str, payload: str,
                          msg_type: str = "interactive",
                          scheduled_at=None,
                          task_uid: Optional[str] = None,
-                         task_version: int = 0) -> bool:
+                         task_version: int = 0, *, session=None) -> bool:
     """通知入队。新建或重新规划成功返回 True，已有待发送／已发送记录返回 False。
 
     【为什么用 on_conflict_do_nothing 而不是先查后插】
@@ -689,7 +807,9 @@ def enqueue_notification(dedupe_key: str, receive_id: str, payload: str,
     不如下方言清楚。
     """
     current = scheduled_at or db.now()
-    with db.session_scope() as s:
+    from contextlib import nullcontext
+
+    with (db.session_scope() if session is None else nullcontext(session)) as s:
         stmt = (
             sqlite_insert(NotificationOutbox)
             .values(
@@ -726,7 +846,8 @@ def enqueue_notification(dedupe_key: str, receive_id: str, payload: str,
         return s.execute(stmt).rowcount == 1
 
 
-def claim_pending_notifications(due_before=None, limit: int = 50) -> List[NotificationOutbox]:
+def claim_pending_notifications(due_before=None, limit: int = 50, *,
+                                exclude_kinds=()) -> List[NotificationOutbox]:
     """取出到点该发的通知，按计划时间从早到晚。
 
     单进程 Worker 不需要「抢占」标记；哪天要跑多实例，这里得改成
@@ -734,28 +855,40 @@ def claim_pending_notifications(due_before=None, limit: int = 50) -> List[Notifi
     再用 rowcount 判定归属（和 confirm_candidate 是同一个套路）。
     """
     due = due_before or db.now()
+    stmt = select(NotificationOutbox).where(
+        NotificationOutbox.status == NOTIFY_PENDING,
+        NotificationOutbox.scheduled_at <= due,
+    )
+    if exclude_kinds:
+        stmt = stmt.where(NotificationOutbox.kind.not_in(exclude_kinds))
     with db.session_scope() as s:
-        return list(s.scalars(
-            select(NotificationOutbox)
-            .where(NotificationOutbox.status == NOTIFY_PENDING)
-            .where(NotificationOutbox.scheduled_at <= due)
-            .order_by(NotificationOutbox.scheduled_at)
-            .limit(limit)
-        ).all())
+        return list(s.scalars(stmt.order_by(NotificationOutbox.scheduled_at).limit(limit)).all())
 
 
-def mark_notification_sent(outbox_uid: str) -> None:
+def mark_notification_sent(outbox_uid: str, *, external_id: Optional[str] = None) -> None:
     with db.session_scope() as s:
         s.execute(
             update(NotificationOutbox)
             .where(NotificationOutbox.uid == outbox_uid)
-            .values(status=NOTIFY_SENT, sent_at=db.now(), updated_at=db.now())
+            .values(status=NOTIFY_SENT, sent_at=db.now(), updated_at=db.now(),
+                    external_id=external_id, last_error=None)
             .execution_options(synchronize_session=False)
         )
 
 
+def note_notification_attempt(outbox_uid: str, attempted_at: datetime) -> None:
+    with db.session_scope() as s:
+        s.execute(
+            update(NotificationOutbox)
+            .where(NotificationOutbox.uid == outbox_uid,
+                   NotificationOutbox.first_attempt_at.is_(None))
+            .values(first_attempt_at=attempted_at)
+        )
+
+
 def mark_notification_failed(outbox_uid: str, error: str,
-                            max_attempts: int = 3) -> str:
+                            max_attempts: int = 3, *,
+                            retry_at: Optional[datetime] = None) -> str:
     """记一次失败。返回该条的新状态：pending（还会重试）或 failed（放弃）。
 
     为什么不立刻标 failed：网络抖动、飞书限流、对方还没授权，都是可恢复的。
@@ -772,6 +905,8 @@ def mark_notification_failed(outbox_uid: str, error: str,
         row.attempts = attempts
         row.last_error = (error or "")[:500]
         row.status = new_status
+        if new_status == NOTIFY_PENDING and retry_at is not None:
+            row.scheduled_at = retry_at
         row.updated_at = db.now()
         return new_status
 
@@ -817,6 +952,24 @@ def list_tasks_needing_info() -> List[Task]:
         return list(session.scalars(select(Task).where(
             Task.status == TASK_NEEDS_INFO, Task.chat_id.in_(permissions.enabled_chat_ids()),
         ).order_by(Task.created_at)).all())
+
+
+def pending_acceptance_rounds(task_uid: Optional[str] = None):
+    """返回待验收任务和本轮首次进入待验收的流水。"""
+    submission_id = select(func.max(TaskStatusLog.id)).where(
+        TaskStatusLog.task_id == Task.id,
+        TaskStatusLog.to_status == TASK_PENDING_ACCEPTANCE,
+        or_(TaskStatusLog.from_status.is_(None),
+            TaskStatusLog.from_status != TASK_PENDING_ACCEPTANCE),
+    ).correlate(Task)
+    tasks = select(Task, TaskStatusLog).join(
+        TaskStatusLog, TaskStatusLog.id == submission_id.scalar_subquery(),
+    ).where(Task.status == TASK_PENDING_ACCEPTANCE,
+            Task.chat_id.in_(permissions.enabled_chat_ids()))
+    if task_uid is not None:
+        tasks = tasks.where(Task.uid == task_uid)
+    with db.session_scope() as session:
+        return session.execute(tasks.order_by(TaskStatusLog.created_at, Task.id)).all()
 
 
 def list_notifications(status: Optional[str] = None,
@@ -999,11 +1152,16 @@ def prepare_calendar_request(task_uid: str, request_body: str) -> str:
 def pending_calendar_tasks(now, limit: int = 50, chat_ids=None, mode: str = "application") -> List[str]:
     """选取缺失、落后或失败到期的日程，也覆盖创建前进程退出的情况。"""
     row = TaskCalendarEvent
+    cutoff = os.getenv("CALENDAR_NEW_TASK_AFTER_ID", "")
+    strict = os.getenv("CALENDAR_PERSONAL_NEW_ONLY", "0") == "1"
+    if strict and (mode != "personal" or not cutoff.isascii() or not cutoff.isdecimal()):
+        return []
     with db.session_scope() as s:
         return list(s.scalars(
             select(Task.uid)
             .outerjoin(row, row.task_uid == Task.uid)
             .where(
+                Task.id > int(cutoff) if strict else True,
                 Task.chat_id.in_(chat_ids) if chat_ids is not None else True,
                 or_(row.retry_at.is_(None), row.retry_at <= now),
                 or_(

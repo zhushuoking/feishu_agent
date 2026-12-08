@@ -126,6 +126,27 @@ def test_feedback_entry_acknowledges_in_private_chat(database, monkeypatch, chat
     assert "待验收" in text
 
 
+def test_failed_feedback_receipt_does_not_reenter_task_recognition(database, monkeypatch):
+    import main
+
+    task = make_task(status=TASK_IN_PROGRESS)
+    candidate = repo.get_candidate(task.candidate_uid)
+    cmd = make_cmd(text="做完了", sender_open_id=OWNER, parent_id=candidate.message_id)
+    monkeypatch.setattr(main.models, "parse_event", lambda *args: cmd)
+    monkeypatch.setattr(main.store, "is_new_event", lambda *args: True)
+    monkeypatch.setattr(main.detector, "detect", lambda *args: pytest.fail("unexpected model call"))
+    flushed = []
+    monkeypatch.setattr(main.events, "flush_async", lambda: flushed.append(True))
+
+    def unavailable(*args):
+        raise TimeoutError
+
+    monkeypatch.setattr(main.feishu_api, "send_text_to_user", unavailable)
+    main.on_message(SimpleNamespace(event=None, header=None))
+    assert repo.get_task(task.uid).status == TASK_PENDING_ACCEPTANCE
+    assert flushed == [True]
+
+
 def test_worker_retries_with_same_message_key_and_registers_private_card(database, monkeypatch):
     import feishu_api
 

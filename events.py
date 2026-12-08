@@ -38,7 +38,9 @@ import cards
 import db
 import repo
 import permissions
-from models_db import TASK_PENDING_ACCEPTANCE
+from models_db import TASK_DONE, TASK_PENDING_ACCEPTANCE
+
+ATTACHMENT_KIND = "task_attachment"
 
 # 动作 → 给收件人看的一句话。用第二人称写，读的人才知道该干什么。
 SUMMARIES = {
@@ -95,8 +97,8 @@ def recipients(task, action: str, operator_open_id: str = "") -> List[str]:
 
 
 def on_transition(result, action: str, from_status: str,
-                  operator_open_id: str = "") -> int:
-    """状态流转成功后调用：生成通知卡并入队。返回入队条数。
+                  operator_open_id: str = "", *, session=None) -> int:
+    """生成通知卡并入队，可以和状态流水在同一个事务中提交。
 
     只写发件箱，不发消息 —— 发送是 Worker 的事（或调用方自己触发 flush）。
     这样在卡片回调里调用也不会因为网络慢而超过飞书 3 秒限制。
@@ -109,16 +111,12 @@ def on_transition(result, action: str, from_status: str,
         return 0
 
     task = result.task
-    targets = recipients(task, action, operator_open_id)
-    if not targets:
-        return 0
-
     who = cards.at(operator_open_id) if operator_open_id else "有人"
     hint = f"{who} {SUMMARIES[action]}"
 
     current = db.now()
     queued = 0
-    for open_id in targets:
+    for open_id in recipients(task, action, operator_open_id):
         # 每个人的卡按他自己的权限渲染，私聊是一对一，可以这么做
         card = cards.build_task_card(task, open_id, hint=hint)
         key = event_key(task.uid, action, task.version, open_id)
@@ -127,12 +125,78 @@ def on_transition(result, action: str, from_status: str,
             kind="task_event", scheduled_at=current,
             # 带上任务和版本：Worker 发出去之后要靠它把这张卡的 message_id
             # 登记进 task_card，否则下次状态变更就刷不到这张卡
-            task_uid=task.uid, task_version=task.version,
+            task_uid=task.uid, task_version=task.version, session=session,
         ):
             queued += 1
             print(f"[NOTIFY] 入队 {action} → {open_id[:12]}… key={key}")
 
+    if action == "submit" and task.creator_open_id:
+        for attachment in task.current_attachments:
+            if repo.enqueue_notification(
+                f"ATTACHMENT:{attachment.id}:{task.creator_open_id}",
+                task.creator_open_id, attachment.source_message_id,
+                kind=ATTACHMENT_KIND, msg_type="forward", scheduled_at=current,
+                task_uid=task.uid, task_version=task.version, session=session,
+            ):
+                queued += 1
+
     return queued
+
+
+def valid_attachment_delivery(row) -> bool:
+    task = repo.get_task(row.task_uid)
+    if (task is None or task.status not in (TASK_PENDING_ACCEPTANCE, TASK_DONE)
+            or not permissions.chat_enabled(task.chat_id) or row.receive_id_type != "open_id"
+            or not task.creator_open_id or row.receive_id != task.creator_open_id):
+        return False
+    return any(
+        attachment.source_message_id == row.payload and attachment.submission_version == row.task_version
+        for attachment in task.current_attachments
+    )
+
+
+def refresh_delivery(row) -> bool:
+    """仍属当前验收轮次的通知使用最新卡片，已结束的轮次不再投递。"""
+    parts = row.dedupe_key.split(":", 4)
+    if (len(parts) != 5 or parts[0] != "EVENT" or parts[1] != row.task_uid
+            or parts[2] not in NOTIFY_ACTIONS or not parts[3].isdigit()
+            or parts[4] != row.receive_id or row.receive_id_type != "open_id"):
+        return False
+    _, task_uid, action, version_text, recipient = parts
+    version = int(version_text)
+    if action == "submit":
+        rounds = repo.pending_acceptance_rounds(task_uid)
+        if not rounds:
+            return False
+        task, submission = rounds[0]
+        if version != (submission.task_version if submission.task_version is not None else task.version):
+            return False
+        if recipient not in recipients(task, action, submission.operator_open_id):
+            return False
+        if version != task.version:
+            operator = cards.at(submission.operator_open_id)
+            row.payload = cards.card_to_content(cards.build_task_card(
+                task, recipient, hint=f"{operator} {SUMMARIES[action]}",
+            ))
+            row.task_version = task.version
+        return True
+
+    task = repo.get_task(task_uid)
+    if (task is None or not permissions.chat_enabled(task.chat_id)
+            or recipient not in recipients(task, action)):
+        return False
+    if version == task.version:
+        return True
+    # 添加草稿附件会刷新卡片版本，但没有产生新的状态流水。
+    latest_change = max(task.logs, key=lambda log: log.id, default=None)
+    if latest_change is None or version != latest_change.task_version:
+        return False
+    operator = cards.at(latest_change.operator_open_id) if latest_change.operator_open_id else "有人"
+    row.payload = cards.card_to_content(cards.build_task_card(
+        task, recipient, hint=f"{operator} {SUMMARIES[action]}",
+    ))
+    row.task_version = task.version
+    return True
 
 
 def flush_async() -> None:

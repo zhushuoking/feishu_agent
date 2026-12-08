@@ -18,7 +18,7 @@ muted 的错误。把它做成纯函数，就能拿单测卡住结构，不用�
 
 import json
 import os
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence
 
 import permissions
 import state_machine
@@ -26,9 +26,14 @@ from models_db import (
     TASK_BLOCKED, TASK_CANCELLED, TASK_DONE, TASK_IN_PROGRESS,
     TASK_NEEDS_INFO, TASK_PENDING_ACCEPTANCE, TASK_TODO,
 )
+from schemas import CANDIDATE_DEADLINE_FORMAT, CANDIDATE_EDIT_TEXT_FIELDS
 
 ACTION_CONFIRM = "confirm"
 ACTION_REJECT = "reject"
+ACTION_EDIT = "candidate.edit"
+ACTION_EDIT_CONFIRM = "candidate.edit_confirm"
+ACTION_EDIT_BACK = "candidate.edit_back"
+DEADLINE_REQUEST_HINT = "请回复本任务卡：申请延期：下周五18:00；原因：填写实际原因"
 
 # 卡片配色：蓝=待处理，绿=成功，灰=已废弃，橙=需要澄清
 TEMPLATE_PENDING = "blue"
@@ -186,6 +191,7 @@ def build_candidate_card(cand) -> Dict[str, Any]:
         "tag": "action",
         "actions": [
             _button("确认建单", "primary", ACTION_CONFIRM, cand.uid),
+            _button("修改", "default", ACTION_EDIT, cand.uid),
             _button("忽略", "default", ACTION_REJECT, cand.uid),
         ],
     })
@@ -201,6 +207,71 @@ def build_candidate_card(cand) -> Dict[str, Any]:
             "title": {"tag": "plain_text", "content": "识别到一条可能的任务，请确认"},
         },
         "elements": elements,
+    }
+
+
+def build_candidate_edit_card(cand, operator_open_id: str,
+                              group_members: Sequence[str] = ()) -> Dict[str, Any]:
+    owners = cand.assignee_open_ids or []
+    reviewer = permissions.default_reviewer(cand.chat_id) or cand.sender_open_id
+    people = dict.fromkeys(
+        person for person in [*owners, reviewer, cand.sender_open_id, operator_open_id, *group_members]
+        if person
+    )
+    options = [{"value": person} for person in people]
+    deadline = cand.deadline_at.strftime(CANDIDATE_DEADLINE_FORMAT) if cand.deadline_at else ""
+    inputs = [
+        {
+            "tag": "input", "name": name,
+            "label": {"tag": "plain_text", "content": label},
+            "default_value": getattr(cand, name) or "",
+            "max_length": limit,
+            "required": name == "title",
+        }
+        for name, (label, limit) in CANDIDATE_EDIT_TEXT_FIELDS.items()
+    ]
+    submit = _button("保存并确认建单", "primary", ACTION_EDIT_CONFIRM, cand.uid)
+    submit.update(name="edit_submit", action_type="form_submit")
+    submit["text"]["tag"] = "lark_md"
+    return {
+        "config": {"wide_screen_mode": True, "update_multi": True},
+        "header": {
+            "template": TEMPLATE_PENDING,
+            "title": {"tag": "plain_text", "content": "修改任务候选"},
+        },
+        "elements": [
+            {
+                "tag": "form", "name": "candidate_edit",
+                "elements": [
+                    *inputs,
+                    {
+                        "tag": "input", "name": "deadline", "default_value": deadline,
+                        "label": {"tag": "plain_text", "content": "截止时间（北京时间）"},
+                        "placeholder": {"tag": "plain_text", "content": "YYYY-MM-DD HH:MM"},
+                        "max_length": 16,
+                    },
+                    {
+                        "tag": "multi_select_person", "name": "assignees", "required": True,
+                        "placeholder": {"tag": "plain_text", "content": "选择负责人（可多选）"},
+                        "options": options, "selected_values": owners,
+                    },
+                    {
+                        "tag": "select_person", "name": "primary_owner",
+                        "placeholder": {"tag": "plain_text", "content": "指定主负责人（多人时必选）"},
+                        "options": options,
+                    },
+                    {
+                        "tag": "select_person", "name": "reviewer",
+                        "placeholder": {"tag": "plain_text", "content": "选择验收人"},
+                        "options": options, "initial_option": reviewer,
+                    },
+                    submit,
+                ],
+            },
+            {"tag": "action", "actions": [
+                _button("返回确认卡", "default", ACTION_EDIT_BACK, cand.uid),
+            ]},
+        ],
     }
 
 
@@ -244,11 +315,15 @@ def build_task_card(task, viewer_open_id: Optional[str] = None,
     if task.is_overdue:
         status_text += "　**已逾期**"
 
+    owners = task.owner_open_ids
     fields = [
         _field("任务", task.title, short=False),
         _field("状态", status_text),
         _field("截止", _fmt_dt(task.deadline_at)),
-        _field("负责人", "、".join(at(i) for i in task.owner_open_ids) or "未指定"),
+        _field("负责人", "、".join(
+            f"{at(i)}（主）" if i == task.primary_owner_open_id and len(owners) > 1 else at(i)
+            for i in owners
+        ) or "未指定"),
         _field("交付物", task.deliverable or "未指定"),
         _field("发起人", at(task.creator_open_id)),
         _field("验收人", at(task.effective_reviewer_open_id)),
@@ -263,10 +338,28 @@ def build_task_card(task, viewer_open_id: Optional[str] = None,
         fields.append(_field("待补充", "、".join(task.missing_info), short=False))
 
     elements: List[Dict[str, Any]] = [{"tag": "div", "fields": fields}]
+    can_add_attachment = (
+        viewer_open_id in owners and "submit" in state_machine.next_actions(status)
+    )
+    if viewer_open_id and (viewer_open_id in owners or viewer_open_id == task.creator_open_id):
+        names = [
+            attachment.file_name for attachment in task.current_attachments
+            if can_add_attachment or attachment.submission_version is not None
+        ]
+        if names or can_add_attachment:
+            attachment_text = ["交付附件", *(names or ["未添加"])]
+            if can_add_attachment:
+                attachment_text.append("在本卡右上角点击「回复」，再发送文件或图片。提交验收时将随通知发送。")
+            elements.append({
+                "tag": "div",
+                "text": {"tag": "plain_text", "content": "\n".join(attachment_text)},
+            })
     if task.status == TASK_NEEDS_INFO:
         elements.append({"tag": "div", "text": _md(
             "请回复本卡填写：\n补充信息\n交付物：需要提交的具体成果\n截止时间：明确的日期和时间"
         )})
+    elif task.deadline_at and not state_machine.is_terminal(status) and viewer_open_id in owners:
+        elements.append(_note(DEADLINE_REQUEST_HINT))
 
     if hint:
         elements.append({"tag": "hr"})

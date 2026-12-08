@@ -58,6 +58,8 @@ def default_reviewer(chat_id: str) -> str:
 
 # 动作 → 允许的角色。收紧权限就改这里。
 ACTION_ROLES = {
+    "request_deadline": {ROLE_OWNER},
+    "decide_deadline": {ROLE_CREATOR, ROLE_MANAGER},
     "supplement": {ROLE_OWNER, ROLE_CREATOR, ROLE_REVIEWER, ROLE_MANAGER},
     "start": {ROLE_OWNER},
     "block": {ROLE_OWNER},
