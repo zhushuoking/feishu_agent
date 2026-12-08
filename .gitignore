@@ -44,3 +44,5 @@ desktop.ini
 logs/
 backups/
 config/*_verified.json
+
+/outputs/

@@ -1,5 +1,6 @@
 """普通任务→正式表；只镜像已有个人日历，不创建日程。默认不启用。"""
 from contextlib import closing
+from task_people import people, valid_open_id
 import json
 import re
 import sqlite3
@@ -51,7 +52,7 @@ def fields_for(row):
     if not row['event_id'] or not row['calendar_id'] or not row['message_id']:
         return None
     body = json.loads(row['request_body'] or '{}')
-    if not row['open_id'].startswith('ou_'):
+    if not valid_open_id(row['open_id']):
         return None
     if row.get('title') and row.get('deadline_at'):
         from calendar_sync import _lead_minutes
@@ -198,18 +199,22 @@ class Mirror:
         for key,group in groups.items():
             destination=self.destination(key,group[0]['id'])
             if destination is None:continue
-            mapped=[fields_for(row) for row in group]
+            owners = people([row['open_id'] for row in group], key)
+            eligible = [row for row in group if valid_open_id(row['open_id'])]
+            if not eligible:
+                continue
+            mapped=[fields_for(row) for row in eligible]
             fields=mapped[0] if all(mapped) else None
             if fields is not None:
-                fields['负责人']=[{'id':row['open_id']} for row in group]
+                fields['负责人']=owners
             else:
-                if not all(row['status'] in ('CANCELLED','NEEDS_INFO') and row['cal_status'] in ('skipped','deleted') and row['synced_version']==row['version'] for row in group):continue
+                if not all(row['status'] in ('CANCELLED','NEEDS_INFO') and row['cal_status'] in ('skipped','deleted') and row['synced_version']==row['version'] for row in eligible):continue
                 with self.connect() as c:old=c.execute('SELECT applied FROM mirror WHERE key=?',(key,)).fetchone()
                 if not old or not old[0]:continue
                 fields=json.loads(old[0]);fields['状态']='已取消' if group[0]['status']=='CANCELLED' else '已进日历'
             if destination=='workbench':
                 from workbench_profile import map_task
-                try:fields=map_task(dict(group[0]),fields,[r['open_id'] for r in group],short_title)
+                try:fields=map_task(dict(eligible[0]),fields,[r['open_id'] for r in eligible],short_title)
                 except (ValueError,KeyError,TypeError):continue
             with self.connect() as c:
                 old=c.execute('SELECT applied,status FROM mirror WHERE key=?',(key,)).fetchone()

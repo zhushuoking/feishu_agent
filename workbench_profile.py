@@ -1,6 +1,7 @@
 """Offline workbench profile for the existing Mirror; not registered in production."""
 from datetime import datetime,timedelta
 from models import TZ_SHANGHAI
+from task_people import people
 
 TZ=TZ_SHANGHAI
 APP='EXAMPLE_RESOURCE_0'
@@ -33,9 +34,8 @@ def millis(value):
 def map_task(task,calendar,owners,title_formatter):
     """Called after the existing Mirror confirms all owner calendars at task.version."""
     if task['status'] not in STATES or task['priority'] not in PRIORITIES:raise ValueError('未知状态或优先级')
-    owners=list(dict.fromkeys(owners))
-    if not owners or any(not p.startswith('ou_') for p in owners):raise ValueError('缺少可靠负责人')
-    if not task.get('creator_open_id','').startswith('ou_'):raise ValueError('缺少可靠发起人')
+    owners = people(owners, task.get('uid'))
+    creator = people([task.get('creator_open_id')], task.get('uid'), '发起人')
     if not calendar.get('日程ID') or not calendar.get('日历ID'):raise ValueError('尚未确认个人日历')
     if task.get('uid') is None or not task.get('message_id'):raise ValueError('缺少稳定来源标识')
     text=task.get('description') or ''
@@ -43,8 +43,8 @@ def map_task(task,calendar,owners,title_formatter):
         if task.get(key):text+=('\n' if text else '')+label+'：'+task[key]
     return {'任务名称':title_formatter(task['title']),'任务描述':text,'优先级':PRIORITIES[task['priority']],
             '状态':STATES[task['status']],'截止日期':millis(task['deadline_at']),
-            'Agent任务ID':task['uid'],'负责人':[{'id':p} for p in owners],
-            '发起人':[{'id':task['creator_open_id']}],'来源群':task['chat_id'],'原始消息ID':task['message_id'],
+            'Agent任务ID':task['uid'],'负责人':owners,
+            **({'发起人':creator} if creator else {}),'来源群':task['chat_id'],'原始消息ID':task['message_id'],
             '日程ID':calendar['日程ID'],'日历ID':calendar['日历ID'],
             '创建时间':millis(task['created_at']),**({'完成时间':millis(task['completed_at'])} if task.get('completed_at') else {})}
 
