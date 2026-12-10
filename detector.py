@@ -11,11 +11,15 @@ import deadline
 import llm
 import prompts
 from models import Mention, MessageCommand
-from schemas import TaskRecognition
+from schemas import MAX_TASKS_PER_MESSAGE, TaskRecognition
 
 
 class DetectionError(RuntimeError):
     """识别失败。上层应把消息转入人工队列，不要静默丢弃。"""
+
+
+class TooManyCandidates(DetectionError):
+    """模型返回的候选超过单次响应上限，可尝试拆分输入。"""
 
 
 def _validate_mentions(result: TaskRecognition, mentions: List[Mention]) -> TaskRecognition:
@@ -68,6 +72,9 @@ def detect(cmd: MessageCommand) -> TaskRecognition:
     except llm.LLMError as exc:
         raise DetectionError(str(exc)) from exc
 
+    raw_tasks = raw.get("tasks") if isinstance(raw, dict) else None
+    if isinstance(raw_tasks, list) and len(raw_tasks) > MAX_TASKS_PER_MESSAGE:
+        raise TooManyCandidates(f"模型返回 {len(raw_tasks)} 个候选，单次上限为 {MAX_TASKS_PER_MESSAGE} 个")
     try:
         result = TaskRecognition.model_validate(raw)
     except Exception as exc:  # pydantic.ValidationError

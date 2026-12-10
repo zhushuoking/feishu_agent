@@ -12,7 +12,7 @@ import re
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import List, Optional
+from typing import List, Optional, Sequence
 
 from sqlalchemy import and_, func, or_, select, text, update
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
@@ -27,8 +27,8 @@ from models_db import (
     CAND_CONFIRMED, CAND_EXPIRED, CAND_PENDING, CAND_REJECTED,
     NOTIFY_FAILED, NOTIFY_PENDING, NOTIFY_SENT, NOTIFY_SKIPPED,
     TASK_DONE, TASK_NEEDS_INFO, TASK_PENDING_ACCEPTANCE, TASK_TERMINAL, TASK_TODO,
-    NotificationOutbox, PersonalCalendarEvent, Task, TaskAssignee, TaskAttachment, TaskCalendarEvent, TaskCandidate,
-    TaskCard, TaskStatusLog,
+    ChatAutoCreate, DocxWatchState, NotificationOutbox, PersonalCalendarEvent, Task, TaskAssignee, TaskAttachment,
+    TaskCalendarEvent, TaskCandidate, TaskCard, TaskStatusLog,
 )
 from schemas import CANDIDATE_DEADLINE_FORMAT, CANDIDATE_EDIT_TEXT_FIELDS, TaskRecognition
 
@@ -40,29 +40,102 @@ def _uid() -> str:
     return uuid.uuid4().hex
 
 
-def save_candidates(result: TaskRecognition, cmd: MessageCommand,
-                    ttl_hours: int = DEFAULT_CANDIDATE_TTL_HOURS) -> List[TaskCandidate]:
-    """把一次识别的所有候选落库，返回本次真正新建的那些。
+def auto_create_enabled(chat_id: str) -> bool:
+    with db.session_scope() as session:
+        setting = session.get(ChatAutoCreate, chat_id)
+        return setting is not None and setting.enabled
 
-    幂等：同一条消息重复识别（模型重试、事件重投）不会产生重复候选，
-    靠 UniqueConstraint(message_id, seq) 兜底，插入前先查一次只是为了返回干净的结果。
-    """
-    if not result.tasks:
+
+def set_auto_create(chat_id: str, enabled: bool) -> None:
+    with db.session_scope() as session:
+        session.execute(
+            sqlite_insert(ChatAutoCreate).values(chat_id=chat_id, enabled=enabled)
+            .on_conflict_do_update(index_elements=[ChatAutoCreate.chat_id], set_={"enabled": enabled})
+        )
+
+
+@dataclass(frozen=True)
+class DocumentCandidateSource:
+    url: str
+    key: str
+    paragraph: str
+
+
+def _document_keys(session, keys: set[str]) -> set[str]:
+    return set(session.scalars(select(TaskCandidate.source_doc_key).where(
+        TaskCandidate.source_doc_key.in_(keys),
+        TaskCandidate.status != CAND_EXPIRED,
+    )))
+
+
+def existing_document_keys(keys: set[str]) -> set[str]:
+    with db.session_scope() as session:
+        return _document_keys(session, keys)
+
+
+def get_docx_watch_versions(key: str) -> dict[str, int] | None:
+    with db.session_scope() as session:
+        state = session.get(DocxWatchState, key)
+        return state.versions if state else None
+
+
+def save_docx_watch_versions(key: str, versions: dict[str, int]) -> None:
+    with db.session_scope() as session:
+        session.execute(
+            sqlite_insert(DocxWatchState).values(key=key, versions=versions)
+            .on_conflict_do_update(index_elements=[DocxWatchState.key], set_={"versions": versions})
+        )
+
+
+def save_candidates(result: TaskRecognition, cmd: MessageCommand,
+                    ttl_hours: int = DEFAULT_CANDIDATE_TTL_HOURS, *,
+                    document_sources: Optional[List[DocumentCandidateSource]] = None,
+                    enqueue_cards_at: Optional[datetime] = None) -> List[TaskCandidate]:
+    """把一次识别的所有候选落库，返回本次真正新建的那些。"""
+    return _save_candidate_batches([(result, document_sources)], cmd, ttl_hours, enqueue_cards_at)
+
+
+def save_document_candidates(
+    batches: Sequence[tuple[TaskRecognition, Sequence[DocumentCandidateSource]]],
+    cmd: MessageCommand, *, enqueue_cards_at: Optional[datetime] = None,
+) -> List[TaskCandidate]:
+    """一次提交文档的全部识别批次，保留各批次的识别信息。"""
+    return _save_candidate_batches(batches, cmd, DEFAULT_CANDIDATE_TTL_HOURS, enqueue_cards_at)
+
+
+def _save_candidate_batches(
+    batches: Sequence[tuple[TaskRecognition, Sequence[DocumentCandidateSource] | None]],
+    cmd: MessageCommand, ttl_hours: int, enqueue_cards_at: datetime | None,
+) -> List[TaskCandidate]:
+    candidates = [
+        (result, task, sources[index] if sources else None)
+        for result, sources in batches
+        for index, task in enumerate(result.tasks)
+    ]
+    if not candidates:
         return []
 
     created_at = db.now()
     expires_at = created_at + timedelta(hours=ttl_hours)
     fresh: List[TaskCandidate] = []
 
+    document_keys = {source.key for _, _, source in candidates if source is not None}
     with db.session_scope() as s:
+        existing_document_keys = set()
+        if document_keys:
+            # 同一段落可能有多个候选。先锁定数据库，再整体检查并落库。
+            s.execute(text("BEGIN IMMEDIATE"))
+            existing_document_keys = _document_keys(s, document_keys)
         existing = set(
             s.scalars(
                 select(TaskCandidate.seq).where(TaskCandidate.message_id == cmd.message_id)
             ).all()
         )
 
-        for seq, task in enumerate(result.tasks, 1):
+        for seq, (result, task, source) in enumerate(candidates, 1):
             if seq in existing:
+                continue
+            if source and source.key in existing_document_keys:
                 continue
             cand = TaskCandidate(
                 uid=_uid(),
@@ -73,7 +146,9 @@ def save_candidates(result: TaskRecognition, cmd: MessageCommand,
                 chat_type=cmd.chat_type,
                 sender_open_id=cmd.sender_open_id,
                 message_sent_at=cmd.sent_at,
-                raw_text=cmd.text,
+                raw_text=source.paragraph if source else cmd.text,
+                source_doc_url=source.url if source else None,
+                source_doc_key=source.key if source else None,
                 title=task.title,
                 description=task.description,
                 deliverable=task.deliverable,
@@ -96,6 +171,10 @@ def save_candidates(result: TaskRecognition, cmd: MessageCommand,
             )
             s.add(cand)
             fresh.append(cand)
+            if enqueue_cards_at is not None:
+                # 发件箱发送时会从候选重建卡片。候选和通知共用一个事务。
+                enqueue_notification(f"CANDIDATE:{cand.uid}", cmd.sender_open_id, "{}",
+                                     kind="candidate_confirm", scheduled_at=enqueue_cards_at, session=s)
 
         s.flush()  # 拿到自增 id 之前先落盘，之后对象仍可用（expire_on_commit=False）
 
@@ -260,8 +339,9 @@ def reject_candidate(uid: str, operator_open_id: str = "", reason: str = "") -> 
 def confirm_candidate(uid: str, operator_open_id: str = "",
                       assignee_open_ids: Optional[List[str]] = None,
                       reviewer_open_id: Optional[str] = None, *,
-                      edit_form: Optional[dict] = None) -> Optional[Task]:
-    """人工确认候选 → 生成正式任务，并写第一条状态日志。
+                      edit_form: Optional[dict] = None,
+                      auto_mention_ids: Optional[set[str]] = None) -> Optional[Task]:
+    """确认候选并生成正式任务。自动建单时须提供消息中核验过的 @ 人员。
 
     可传入补正后的负责人列表。条件更新只让一个调用取得有效的待确认候选。
     权限或必填项校验失败时抛出 CandidateActionError，回滚对候选的更新。
@@ -275,6 +355,17 @@ def confirm_candidate(uid: str, operator_open_id: str = "",
         owners = assignee_open_ids if assignee_open_ids is not None else list(
             cand.assignee_open_ids or []
         )
+        reason = "修改候选后确认建单" if edit_form is not None else "候选确认后建单"
+        if auto_mention_ids is not None:
+            # 抢占后在同一事务内复查开关，关闭指令与自动建单共用 SQLite 写锁。
+            setting = s.get(ChatAutoCreate, cand.chat_id)
+            if setting is None or not setting.enabled:
+                raise CandidateActionError("群内自动建单已关闭")
+            if (cand.chat_type != "group" or cand.candidate_type != "task"
+                    or operator_open_id != cand.sender_open_id or not owners
+                    or operator_open_id in owners or not auto_mention_ids.issuperset(owners)):
+                raise CandidateActionError("自动建单要求负责人均为消息中实际 @ 的其他成员")
+            reason = "群内 @ 任务自动建单"
         fields = dict(title=cand.title, deliverable=cand.deliverable,
                       acceptance_criteria=cand.acceptance_criteria,
                       deadline_text=cand.deadline_text, deadline_at=cand.deadline_at)
@@ -338,7 +429,7 @@ def confirm_candidate(uid: str, operator_open_id: str = "",
             from_status=None, to_status=task.status,
             task_version=task.version,
             operator_open_id=operator_open_id or None,
-            reason="修改候选后确认建单" if edit_form is not None else "候选确认后建单",
+            reason=reason,
             created_at=current,
         ))
         if native_task.enabled():

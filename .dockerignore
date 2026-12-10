@@ -1,0 +1,7 @@
+**
+!requirements.txt
+!*.py
+!config/
+!config/*.json
+!scripts/
+!scripts/*.py

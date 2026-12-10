@@ -144,6 +144,7 @@ def _upgrade(connection) -> None:
     from sqlalchemy import inspect
 
     wanted = {
+        "task_candidate": {"source_doc_url": "TEXT", "source_doc_key": "VARCHAR(64)"},
         "task": {
             "completion_note": "TEXT",
             "review_note": "TEXT",

@@ -1,0 +1,29 @@
+name: feishu-task-demo
+
+x-runtime: &runtime
+  image: feishu-task-agent:demo
+  env_file:
+    - path: ./.local/demo.env
+      format: raw
+  environment:
+    TASK_AGENT_DB: /data/task_agent.db
+  volumes:
+    - task_data:/data
+  init: true
+  restart: unless-stopped
+
+services:
+  agent:
+    <<: *runtime
+    build: .
+    command: ["python", "main.py"]
+
+  worker:
+    <<: *runtime
+    command: ["python", "worker.py"]
+    volumes:
+      - task_data:/data
+      - ./.local/demo-task-table:/app/.local/feishu-tables
+
+volumes:
+  task_data:

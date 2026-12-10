@@ -113,7 +113,7 @@ def test_feedback_entry_acknowledges_in_private_chat(database, monkeypatch, chat
         cmd.chat_id = task.chat_id
         cmd.parent_id = cmd.root_id = repo.get_candidate(task.candidate_uid).message_id
     monkeypatch.setattr(main.models, "parse_event", lambda *args: cmd)
-    monkeypatch.setattr(main.store, "is_new_event", lambda *args: True)
+    main.store.init_db(database)
     monkeypatch.setattr(main.detector, "detect", lambda *args: pytest.fail("unexpected model call"))
     messages = []
     monkeypatch.setattr(main.feishu_api, "send_text_to_user",
@@ -133,7 +133,7 @@ def test_failed_feedback_receipt_does_not_reenter_task_recognition(database, mon
     candidate = repo.get_candidate(task.candidate_uid)
     cmd = make_cmd(text="做完了", sender_open_id=OWNER, parent_id=candidate.message_id)
     monkeypatch.setattr(main.models, "parse_event", lambda *args: cmd)
-    monkeypatch.setattr(main.store, "is_new_event", lambda *args: True)
+    main.store.init_db(database)
     monkeypatch.setattr(main.detector, "detect", lambda *args: pytest.fail("unexpected model call"))
     flushed = []
     monkeypatch.setattr(main.events, "flush_async", lambda: flushed.append(True))

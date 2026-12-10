@@ -182,6 +182,9 @@ def build_candidate_card(cand) -> Dict[str, Any]:
             "text": _md(f"**需要澄清**\n{cand.clarification_question}"),
         })
 
+    if getattr(cand, "source_doc_url", None):
+        elements.append({"tag": "div", "text": _md(f"[查看来源飞书文档]({cand.source_doc_url})")})
+
     elements.append({"tag": "hr"})
     elements.append({
         "tag": "div",

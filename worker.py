@@ -263,6 +263,7 @@ def _drain_outbox(now: Optional[datetime] = None,
         weekly = row.kind in (weekly_reports.PREVIEW, weekly_reports.PUBLISH)
         durable_notice = weekly or row.kind in (
             deadline_approval.REQUEST_NOTICE, deadline_approval.RESULT_NOTICE, events.ATTACHMENT_KIND,
+            "candidate_confirm",
         )
         if not durable_notice and notify.is_too_late(row.scheduled_at, now):
             if not dry_run:
@@ -427,6 +428,9 @@ def tick(now: Optional[datetime] = None, dry_run: bool = False,
             notify.plan_task_info_reminders(now, repo.last_task_reminder_sent_times(notify.TASK_INFO_KIND)),
             now, dry_run, "任务待补充",
         )
+    if not dry_run and (os.getenv("FEISHU_DOCX_WATCH_URL") or os.getenv("FEISHU_DOCX_WATCH_FOLDER_TOKEN")):
+        import docx_watch
+        docx_watch.tick(now)
     stats.update(drain_outbox(now, sender=sender, dry_run=dry_run))
     if not dry_run:
         try:

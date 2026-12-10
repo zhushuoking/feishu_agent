@@ -36,6 +36,7 @@ from lark_oapi.api.im.v1 import P2ImMessageReceiveV1
 import models
 import store
 import detector
+import docx_import
 import db
 import repo
 import cards
@@ -54,6 +55,37 @@ STATS = {"total": 0, "from_bot": 0, "duplicate": 0, "filtered": 0, "accepted": 0
 _db_ready = False
 # 识别出候选后是否自动推确认卡片。调提示词阶段可以关掉，免得刷屏。
 AUTO_PUSH_CARD = os.getenv("CARD_AUTO_PUSH", "1").strip() != "0"
+
+
+def _handle_auto_command(cmd: models.MessageCommand) -> bool:
+    if cmd.chat_type != "group" or cmd.message_type != "text":
+        return False
+
+    text = cmd.text_raw
+    bot_id = os.getenv("FEISHU_BOT_OPEN_ID", "")
+    for mention in cmd.mentions:
+        if bot_id and mention.open_id == bot_id and mention.key:
+            text = text.replace(mention.key, "")
+    words = text.lower().split()
+    if not words or words[0] != "/auto":
+        return False
+
+    args = words[1:]
+    if args in (["on"], ["off"]):
+        if cmd.sender_open_id not in permissions.chat_managers(cmd.chat_id):
+            reply = "只有本群项目经理可以修改自动建单设置。"
+        else:
+            enabled = args == ["on"]
+            repo.set_auto_create(cmd.chat_id, enabled)
+            reply = "本群 @ 任务自动建单已开启。" if enabled else "本群 @ 任务自动建单已关闭。"
+    elif args in ([], ["status"]):
+        status = "已开启" if repo.auto_create_enabled(cmd.chat_id) else "已关闭"
+        reply = f"本群 @ 任务自动建单{status}。"
+    else:
+        reply = "请使用 /auto on 开启、/auto off 关闭，或 /auto status 查看。"
+
+    feishu_api.send_text_to_user(cmd.sender_open_id, reply)
+    return True
 
 
 def on_message(data: P2ImMessageReceiveV1) -> None:
@@ -88,9 +120,18 @@ def on_message(data: P2ImMessageReceiveV1) -> None:
         return
 
     # 2) 去重：同一 event_id 只处理一次
-    if not store.is_new_event(cmd.event_id, cmd.message_id, cmd.chat_id):
+    if not store.is_new_event(
+        cmd.event_id, cmd.message_id, cmd.chat_id, db_path=db.current_db_path(),
+    ):
         STATS["duplicate"] += 1
         print(f"[DUP ] 重复事件 {cmd.event_id} 已忽略")
+        return
+
+    if _handle_auto_command(cmd):
+        return
+
+    raw_post = getattr(data.event.message, "content", None) if cmd.message_type == "post" else None
+    if docx_import.route(cmd, raw_post, push_cards=AUTO_PUSH_CARD):
         return
 
     # 3) 状态反馈：回复原消息或私聊任务卡说「做完了」「卡住了」，按权限改状态。
@@ -162,13 +203,33 @@ def on_message(data: P2ImMessageReceiveV1) -> None:
         if result.tasks and not saved:
             print("  [入库]     全部已存在，本次没有新增候选（重复识别）")
 
-        # 6) 推确认卡片。发不出去不影响主流程 —— 候选已经在库里，
-        #    可以用 show_db.py 手动确认。
-        if saved and AUTO_PUSH_CARD:
-            for cand in saved:
+        # 只使用飞书事件中真实 @ 的其他成员，负责人仍须通过识别层和建单校验。
+        bot_id = os.getenv("FEISHU_BOT_OPEN_ID", "")
+        mentioned_others = {
+            mention.open_id for mention in cmd.mentions
+            if mention.open_id and mention.open_id not in (cmd.sender_open_id, bot_id)
+            and mention.key not in ("all", "@all", "@_all")
+        }
+        auto_create = bool(saved and mentioned_others and repo.auto_create_enabled(cmd.chat_id))
+        for cand in saved:
+            if auto_create:
+                try:
+                    task = repo.confirm_candidate(
+                        cand.uid, operator_open_id=cmd.sender_open_id,
+                        auto_mention_ids=mentioned_others,
+                    )
+                except repo.CandidateActionError as exc:
+                    print(f"  [AUTO]     保留待确认 candidate={cand.uid[:8]}：{exc}")
+                else:
+                    if task is not None:
+                        print(f"  [AUTO]     已建单 candidate={cand.uid[:8]} task={task.uid[:8]}")
+                        card_action.notify_task_created(cmd.message_id, task)
+                    continue
+
+            if AUTO_PUSH_CARD:
                 feishu_api.push_confirm_card(cand, cards.build_candidate_card(cand))
-        elif saved:
-            print("  [卡片]     CARD_AUTO_PUSH=0，跳过推送")
+            else:
+                print("  [卡片]     CARD_AUTO_PUSH=0，跳过推送")
     except detector.DetectionError as exc:
         print(f"[FAIL] 识别失败，应转人工队列：{exc}")
     except Exception as exc:  # 落库失败不该让长连接挂掉
@@ -179,7 +240,7 @@ def on_message(data: P2ImMessageReceiveV1) -> None:
         cand_desc = " ".join(f"{k}={v}" for k, v in sorted(cand_counts.items())) or "无"
         print(f"计数       : 收到 {STATS['total']} / 机器人 {STATS['from_bot']} "
               f"/ 重复 {STATS['duplicate']} / 有效 {STATS['accepted']} "
-              f"/ 库内事件 {store.count_events()}")
+              f"/ 库内事件 {store.count_events(db_path=db.current_db_path())}")
         print(f"候选库     : {cand_desc} / 正式任务 {repo.count_tasks() if _db_ready else 0}")
 
 
@@ -189,8 +250,8 @@ def main() -> None:
     if not APP_ID or not APP_SECRET:
         raise SystemExit("缺少凭证，请先运行 set_cred.bat")
 
-    store.init_db()   # 事件去重表（sqlite3 直连）
     db.init_db()      # 业务表（SQLAlchemy）：候选 / 任务 / 负责人 / 状态流水
+    store.init_db(db_path=db.current_db_path())  # 事件去重表使用同一个 SQLite 文件
     _db_ready = True
     if os.getenv("CALENDAR_SYNC_ENABLED", "0") != "0" and os.getenv("CALENDAR_SYNC_MODE", "application") == "personal":
         import calendar_auth

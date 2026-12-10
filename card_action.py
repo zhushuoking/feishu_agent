@@ -137,17 +137,7 @@ def _process_candidate(action: str, cid: str, operator_open_id: str,
                 viewer_open_id=operator_open_id, kind="confirmed",
                 version=task.version,
             )
-        # 给负责人推任务卡：建单之后真正要干活的是他，不是发起人。
-        # 放后台线程发，回调本身必须秒回（飞书 3 秒不响应会重推）。
-        _push_task_card_async(task)
-        _reply_task_created_async(cand.message_id, task)
-        # 日历同步：确认建单后去应用主日历建一个「截止前 15 分钟」的占用块。
-        # 内部自带开关和后台线程，没开权限时这一行等于什么都没做。
-        try:
-            import calendar_sync
-            calendar_sync.on_created_async(task.uid)
-        except Exception as exc:
-            print(f"[CAL] 建单后日历同步启动失败：{type(exc).__name__}: {exc}")
+        notify_task_created(cand.message_id, task)
         return Outcome(
             "success", "已建单",
             cards.build_task_card(task, operator_open_id),
@@ -254,6 +244,17 @@ def _process_task(action: str, tid: str, operator_open_id: str,
                               hint=f"操作未生效：{result.message}"),
         ok=False,
     )
+
+
+def notify_task_created(message_id: str, task) -> None:
+    """建单后异步发送任务卡、建单回执并启动日历同步。"""
+    _push_task_card_async(task)
+    _reply_task_created_async(message_id, task)
+    try:
+        import calendar_sync
+        calendar_sync.on_created_async(task.uid)
+    except Exception as exc:
+        print(f"[CAL] 建单后日历同步启动失败：{type(exc).__name__}: {exc}")
 
 
 def _push_task_card_async(task) -> None:

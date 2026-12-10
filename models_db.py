@@ -15,7 +15,7 @@ SQLite 改 ENUM 等于重建表，首期表结构还会变，用字符串 + 应�
 
 from typing import List, Optional
 
-from sqlalchemy import ForeignKey, Index, Integer, JSON, String, Text, UniqueConstraint, text
+from sqlalchemy import Boolean, ForeignKey, Index, Integer, JSON, String, Text, UniqueConstraint, text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from db import Base, TZAwareDateTime, now
@@ -43,8 +43,26 @@ TASK_STATUSES = (
 TASK_TERMINAL = (TASK_DONE, TASK_CANCELLED)
 
 
+class ChatAutoCreate(Base):
+    """群内 @ 任务自动建单设置。没有记录时关闭。"""
+
+    __tablename__ = "chat_auto_create"
+
+    chat_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    enabled: Mapped[bool] = mapped_column(Boolean)
+
+
+class DocxWatchState(Base):
+    """已处理的文档版本和文件夹首次扫描进度。"""
+
+    __tablename__ = "docx_watch_state"
+
+    key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    versions: Mapped[dict] = mapped_column(JSON)
+
+
 class TaskCandidate(Base):
-    """模型识别出的一条候选任务，等人工确认。"""
+    """模型识别出的一条待处理候选任务。"""
 
     __tablename__ = "task_candidate"
     __table_args__ = (
@@ -64,6 +82,8 @@ class TaskCandidate(Base):
     sender_open_id: Mapped[Optional[str]] = mapped_column(String(64))
     message_sent_at: Mapped[Optional[object]] = mapped_column(TZAwareDateTime)
     raw_text: Mapped[Optional[str]] = mapped_column(Text)
+    source_doc_url: Mapped[Optional[str]] = mapped_column(Text)
+    source_doc_key: Mapped[Optional[str]] = mapped_column(String(64))
 
     # 识别结果
     title: Mapped[str] = mapped_column(Text)
@@ -99,7 +119,7 @@ class TaskCandidate(Base):
 
 
 class Task(Base):
-    """人工确认后的正式任务。"""
+    """已建单的正式任务。"""
 
     __tablename__ = "task"
     __table_args__ = (

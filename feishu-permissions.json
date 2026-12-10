@@ -10,6 +10,8 @@
       "im:message.group_msg",
       "im:message:send_as_bot",
       "im:resource",
+      "docx:document:readonly",
+      "space:document:retrieve",
       "wiki:node:read",
       "base:table:read",
       "base:field:read",

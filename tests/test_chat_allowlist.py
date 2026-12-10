@@ -31,7 +31,7 @@ def test_message_entry_filters_before_database_and_model(
     ))
     save = Mock(return_value=[])
     monkeypatch.setattr(main.store, "is_new_event", record)
-    monkeypatch.setattr(main.store, "count_events", lambda: 0)
+    monkeypatch.setattr(main.store, "count_events", lambda **_: 0)
     monkeypatch.setattr(main.feedback, "apply_feedback", feedback)
     monkeypatch.setattr(main.detector, "detect", detect)
     monkeypatch.setattr(main.repo, "save_candidates", save)
@@ -41,3 +41,6 @@ def test_message_entry_filters_before_database_and_model(
 
     assert record.call_count == feedback.call_count == int(expected or chat_type == "p2p")
     assert detect.call_count == save.call_count == int(expected)
+    if record.called:
+        record.assert_called_once_with(cmd.event_id, cmd.message_id, cmd.chat_id,
+                                       db_path=main.db.current_db_path())
